@@ -26,6 +26,7 @@ see LICENSE file.
 #include "libtorrent/aux_/disk_io_thread_pool.hpp"
 #include "libtorrent/aux_/disk_tick_thread.hpp"
 #include "libtorrent/aux_/disk_cache.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/visit_block_iovecs.hpp"
 #include "libtorrent/aux_/time.hpp"
 #include "libtorrent/add_torrent_params.hpp"
@@ -565,7 +566,7 @@ status_t pread_disk_io::do_job(aux::job::partial_read& a, aux::pread_disk_job* j
 
 status_t pread_disk_io::do_job(aux::job::read& a, aux::pread_disk_job* j)
 {
-	a.buf = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"));
+	a.buf = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"), true);
 	if (!a.buf)
 	{
 		j->error.ec = error::no_memory;
@@ -614,7 +615,8 @@ void pread_disk_io::execute_read_batch(jobqueue_t jobs)
 		for (auto it = jobs.iterate(); it.get(); it.next(), ++i)
 		{
 			auto& a = std::get<aux::job::read>(static_cast<aux::pread_disk_job*>(it.get())->action);
-			a.buf = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"));
+			a.buf = disk_buffer_holder(
+				m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"), true);
 			if (!a.buf)
 			{
 				j0->error.ec = error::no_memory;
@@ -737,11 +739,14 @@ bool pread_disk_io::prepare_read(aux::pread_disk_job* j)
 		// the callback returns -1 if the buffer could not be allocated, else a
 		// bitmask of which sides were found: 2 = first block, 1 = second block.
 		int const ret = m_cache.get2(loc, block_idx, [&](char const* buf1, char const* buf2) {
-			buffer =
-				disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"));
-			if (!buffer) return -1;
-			if (buf1) std::memcpy(buffer.data(), buf1 + read_offset, std::size_t(len1));
-			if (buf2) std::memcpy(buffer.data() + len1, buf2, std::size_t(a.buffer_size - len1));
+			buffer = disk_buffer_holder(
+				m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"), true);
+			if (!buffer)
+				return -1;
+			if (buf1)
+				std::memcpy(buffer.data(), buf1 + read_offset, std::size_t(len1));
+			if (buf2)
+				std::memcpy(buffer.data() + len1, buf2, std::size_t(a.buffer_size - len1));
 			return (buf1 ? 2 : 0) | (buf2 ? 1 : 0);
 		});
 
@@ -793,8 +798,8 @@ bool pread_disk_io::prepare_read(aux::pread_disk_job* j)
 	// an aligned read request for one block.
 	if (!m_cache.get(loc, block_idx, [&](span<char const> buf) {
 			TORRENT_ASSERT_VAL(read_offset + int(a.buffer_size) <= buf.size(), read_offset);
-			buffer =
-				disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"));
+			buffer = disk_buffer_holder(
+				m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"), true);
 			if (!buffer) return;
 			std::memcpy(buffer.data(), buf.data() + read_offset, std::size_t(a.buffer_size));
 		}))
@@ -1273,7 +1278,7 @@ status_t pread_disk_io::do_job(aux::job::hash& a, aux::pread_disk_job* j)
 
 	int const piece_size = v1 ? j->storage->files().piece_size(a.piece) : 0;
 	int const piece_size2 = v2 ? j->storage->files().piece_size2(a.piece) : 0;
-	int const blocks_in_piece = v1 ? (piece_size + default_block_size - 1) / default_block_size : 0;
+	int const blocks_in_piece = v1 ? aux::ceil_div(piece_size, default_block_size) : 0;
 	int const blocks_in_piece2 = v2 ? j->storage->files().blocks_in_piece2(a.piece) : 0;
 	aux::open_mode_t const file_mode = file_mode_for_job(j);
 
@@ -2111,7 +2116,7 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 
 	ADD_OUTSTANDING_ASYNC("pread_disk_io::work");
 
-	aux::set_thread_name("lt-disk-thread");
+	aux::set_thread_name(&pool == &m_hash_threads ? "lt-hash-thread" : "lt-disk-thread");
 
 	DLOG("started disk thread\n");
 

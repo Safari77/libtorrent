@@ -16,6 +16,7 @@ see LICENSE file.
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 
 #include "libtorrent/aux_/mmap_storage.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/mmap_disk_io.hpp"
 #include "libtorrent/disk_buffer_holder.hpp"
 #include "libtorrent/aux_/throw.hpp"
@@ -460,7 +461,7 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 	status_t mmap_disk_io::do_job(aux::job::read& a, aux::mmap_disk_job* j)
 	{
 		a.buf = disk_buffer_holder(
-			m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer (cache miss)"));
+			m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer (cache miss)"), true);
 		if (!a.buf)
 		{
 			j->error.ec = error::no_memory;
@@ -606,8 +607,9 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 
 			int const ret =
 				m_store_buffer.get2(loc1, loc2, [&](char const* buf1, char const* buf2) {
-					buffer = disk_buffer_holder(
-						m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer (cache hit)"));
+					buffer = disk_buffer_holder(m_buffer_pool,
+						m_buffer_pool.allocate_buffer("send buffer (cache hit)"),
+						true);
 					if (!buffer)
 					{
 						ec.ec = error::no_memory;
@@ -615,8 +617,10 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 						return 3;
 					}
 
-					if (buf1) std::memcpy(buffer.data(), buf1 + read_offset, std::size_t(len1));
-					if (buf2) std::memcpy(buffer.data() + len1, buf2, std::size_t(r.length - len1));
+					if (buf1)
+						std::memcpy(buffer.data(), buf1 + read_offset, std::size_t(len1));
+					if (buf2)
+						std::memcpy(buffer.data() + len1, buf2, std::size_t(r.length - len1));
 					return (buf1 ? 2 : 0) | (buf2 ? 1 : 0);
 				});
 
@@ -654,8 +658,9 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		else
 		{
 			if (m_store_buffer.get({storage, r.piece, block_offset}, [&](char const* buf) {
-					buffer = disk_buffer_holder(
-						m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer (cache hit)"));
+					buffer = disk_buffer_holder(m_buffer_pool,
+						m_buffer_pool.allocate_buffer("send buffer (cache hit)"),
+						true);
 					if (!buffer)
 					{
 						ec.ec = error::no_memory;
@@ -908,7 +913,7 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 
 		int const piece_size = v1 ? j->storage->files().piece_size(a.piece) : 0;
 		int const piece_size2 = v2 ? j->storage->files().piece_size2(a.piece) : 0;
-		int const blocks_in_piece = v1 ? (piece_size + default_block_size - 1) / default_block_size : 0;
+		int const blocks_in_piece = v1 ? aux::ceil_div(piece_size, default_block_size) : 0;
 		int const blocks_in_piece2 = v2 ? j->storage->files().blocks_in_piece2(a.piece) : 0;
 		aux::open_mode_t const file_mode = file_mode_for_job(j);
 
