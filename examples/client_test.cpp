@@ -21,6 +21,8 @@ see LICENSE file.
 #include <fstream>
 #include <regex>
 #include <thread>
+#include <optional>
+#include <unordered_map>
 #include <algorithm> // for min()/max()
 
 #include "libtorrent/config.hpp"
@@ -614,6 +616,14 @@ int poll_interval = 5;
 int max_connections_per_torrent = 50;
 bool seed_mode = false;
 bool exit_on_finish = false;
+// set when exit_on_finish quits because a torrent failed, to exit with an error
+bool torrent_failed = false;
+
+// while set, the session is paused and is resumed at this time
+std::optional<lt::time_point> resume_paused_at;
+
+// when torrents currently checking files started, to log the check rate
+std::unordered_map<lt::torrent_handle, lt::time_point> checking_start;
 
 bool share_mode = false;
 
@@ -774,7 +784,8 @@ void set_torrent_params(lt::add_torrent_params& p)
 	p.download_limit = torrent_download_limit;
 
 	if (seed_mode) p.flags |= lt::torrent_flags::seed_mode;
-	if (share_mode) p.flags |= lt::torrent_flags::share_mode;
+	if (share_mode)
+		p.flags |= lt::torrent_flags::share_mode;
 	p.save_path = save_path;
 	p.storage_mode = allocation_mode;
 }
@@ -994,6 +1005,47 @@ bool handle_alert(client_state_t& client_state, lt::alert* a)
 {
 	using namespace lt;
 
+	if (auto const* p = alert_cast<state_changed_alert>(a))
+	{
+		if (p->state == torrent_status::checking_files)
+			checking_start[p->handle] = p->timestamp();
+	}
+
+	// the rate would be inflated if checking was interrupted
+	if (auto const* p = alert_cast<torrent_paused_alert>(a))
+		checking_start.erase(p->handle);
+
+	// a torrent added to a paused session doesn't start checking until it's resumed
+	if (auto const* p = alert_cast<torrent_resumed_alert>(a))
+	{
+		auto const it = checking_start.find(p->handle);
+		if (it != checking_start.end())
+			it->second = p->timestamp();
+	}
+
+	if (auto const* p = alert_cast<torrent_checked_alert>(a))
+	{
+		auto const it = checking_start.find(p->handle);
+		if (it != checking_start.end())
+		{
+			auto const ti = p->handle.torrent_file();
+			auto const elapsed = duration_cast<microseconds>(p->timestamp() - it->second);
+			if (g_log_file && ti && elapsed.count() > 0)
+			{
+				// MB is 10^6 bytes, to match connection_tester's rates
+				std::fprintf(g_log_file,
+					"[%" PRId64 "] %s: check rate: %.2f MB/s"
+					" (%" PRId64 " bytes in %" PRId64 " ms)\n",
+					std::int64_t(duration_cast<milliseconds>(p->timestamp() - first_ts).count()),
+					ti->name().c_str(),
+					double(ti->size_on_disk()) / double(elapsed.count()),
+					ti->size_on_disk(),
+					std::int64_t(duration_cast<milliseconds>(elapsed).count()));
+			}
+			checking_start.erase(it);
+		}
+	}
+
 	if (session_stats_alert* s = alert_cast<session_stats_alert>(a))
 	{
 		client_state.ses_view.update_counters(s->counters(), s->timestamp());
@@ -1192,6 +1244,13 @@ bool handle_alert(client_state_t& client_state, lt::alert* a)
 		if (exit_on_finish) quit = true;
 	}
 
+	// a failed torrent will never finish, so don't wait for it
+	if (exit_on_finish && alert_cast<torrent_error_alert>(a))
+	{
+		torrent_failed = true;
+		quit = true;
+	}
+
 	if (save_resume_data_alert* p = alert_cast<save_resume_data_alert>(a))
 	{
 		--num_outstanding_resume_data;
@@ -1364,7 +1423,8 @@ bool is_resume_file(std::string const& s)
 
 void print_usage()
 {
-	std::fprintf(stderr, R"(usage: client_test [OPTIONS] [TORRENT|MAGNETURL]
+	std::fprintf(stderr,
+		R"(usage: client_test [OPTIONS] [TORRENT|MAGNETURL]
 OPTIONS:
 
 CLIENT OPTIONS
@@ -1387,16 +1447,19 @@ CLIENT OPTIONS
   -e <loops>            exit client after the specified number of iterations
                         through the main loop
   -O <log file>         print session stats counters to the specified log file
-  -1                    exit on first torrent completing (useful for benchmarks)
+  -1                    exit on first torrent completing, or with an error on
+                        the first torrent failing (useful for benchmarks)
+  -p <seconds>          start the session paused, and resume it after the
+                        specified number of seconds.
   -i <disk-io>          specify which disk I/O back-end to use. One of:
                         mmap, posix, pread, disabled
 )"
 #ifdef TORRENT_UTP_LOG_ENABLE
-R"(
+		R"(
   -q                    Enable uTP transport-level verbose logging
 )"
 #endif
-R"(
+		R"(
 LIBTORRENT SETTINGS
   --<name-of-setting>=<value>
                         set the libtorrent setting <name> to <value>
@@ -1432,7 +1495,7 @@ examples:
   --alert_mask=error,session_log,torrent_log,peer_log
   --alert_mask=error,dht,dht_log,dht_operation
   --alert_mask=all
-)") ;
+)");
 }
 
 } // anonymous namespace
@@ -1623,6 +1686,9 @@ int main(int argc, char* argv[])
 					loop_limit = atoi(arg);
 					break;
 				}
+				case 'p':
+					resume_paused_at = lt::clock_type::now() + lt::seconds(atoi(arg));
+					break;
 		}
 		++i; // skip the argument
 	}
@@ -1640,6 +1706,8 @@ int main(int argc, char* argv[])
 	}
 
 	lt::session ses(std::move(params));
+	if (resume_paused_at)
+		ses.pause();
 
 	if (rate_limit_locals)
 	{
@@ -1710,6 +1778,12 @@ int main(int argc, char* argv[])
 	while (!quit && loop_limit != 0)
 	{
 		if (loop_limit > 0) --loop_limit;
+
+		if (resume_paused_at && lt::clock_type::now() >= *resume_paused_at)
+		{
+			resume_paused_at.reset();
+			ses.resume();
+		}
 
 		ses.post_torrent_updates();
 		ses.post_session_stats();
@@ -2422,6 +2496,6 @@ done:
 
 	std::printf("closing session\n");
 
-	return 0;
+	return torrent_failed ? 1 : 0;
 }
 
