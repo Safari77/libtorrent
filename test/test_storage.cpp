@@ -283,7 +283,7 @@ int read(std::shared_ptr<mmap_storage> s
 	, aux::open_mode_t mode
 	, storage_error& ec)
 {
-	return s->read(sett, buf, piece, offset, mode, disk_job_flags_t{}, ec);
+	return s->read(sett, buf, piece, offset, mode, disk_job_flags_t{}, {}, ec);
 }
 
 void release_files(std::shared_ptr<mmap_storage> s, storage_error& ec)
@@ -335,7 +335,7 @@ int read(std::shared_ptr<pread_storage> s
 	, aux::open_mode_t mode
 	, storage_error& ec)
 {
-	return s->read(sett, buf, piece, offset, mode, disk_job_flags_t{}, ec);
+	return s->read(sett, buf, piece, offset, mode, disk_job_flags_t{}, {}, ec);
 }
 
 void release_files(std::shared_ptr<pread_storage> s, storage_error& ec)
@@ -1461,6 +1461,41 @@ TORRENT_TEST(rename_pread_disk_io) { test_rename<pread_storage>(current_path());
 TORRENT_TEST_DISK_IO(rename_to_existing) { test_rename_to_existing(current_path(), disk_io); }
 
 TORRENT_TEST(remove_pread_disk_io) { test_remove<pread_storage>(current_path()); }
+
+TORRENT_TEST(pread_issue_read_ahead)
+{
+	std::string const test_path = current_path();
+	delete_dirs(combine_path(test_path, "temp_storage"));
+
+	aux::session_settings set;
+	aux::file_pool fp;
+	std::vector<char> buf;
+	auto [s, info] = setup_torrent<pread_storage>(fp, buf, test_path, set);
+
+	// unlike the per-job advise it normally rides along with,
+	// issue_read_ahead() opens the file itself; calling it before the
+	// file has ever been touched must not crash
+	s->issue_read_ahead(set, 0_piece, {0, 1}, aux::open_mode::read_only);
+
+	std::vector<char> piece0 = new_piece(0x4000);
+	span<char> const piece0_span(piece0.data(), std::ptrdiff_t(piece0.size()));
+	storage_error ec;
+	write(s, set, piece0_span, 0_piece, 0, aux::open_mode::write, ec);
+	TEST_CHECK(!ec);
+
+	// and calling it again once the file is open and holds real data
+	// must not disturb a subsequent read of that same data
+	s->issue_read_ahead(set, 0_piece, {0, 1}, aux::open_mode::read_only);
+
+	std::vector<char> read_buf(0x4000);
+	span<char> const read_buf_span(read_buf.data(), std::ptrdiff_t(read_buf.size()));
+	read(s, set, read_buf_span, 0_piece, 0, aux::open_mode::read_only, ec);
+	TEST_CHECK(!ec);
+	TEST_CHECK(read_buf == piece0);
+
+	release_files(s, ec);
+	TEST_CHECK(!ec);
+}
 
 // tick() runs on a disk thread outside the job fence, so it can race the jobs
 // that create and destroy the part file. Drive both sides from separate
@@ -3438,6 +3473,46 @@ TORRENT_TEST(posix_unaligned_read_both_store_buffer)
 	test_unaligned_read(lt::posix_disk_io_constructor, none_from_store_buffer);
 }
 
+// new_piece_hint is a pure latency optimization (see
+// disk_interface::new_piece_hint): a backend that acts on it (pread_disk_io,
+// via a willneed job dispatched ahead of the queue) or ignores it (mmap,
+// posix) must produce the same read result either way.
+TORRENT_TEST_DISK_IO(new_piece_hint_does_not_disrupt_the_read)
+{
+	test_unaligned_read(disk_io,
+		[](lt::disk_interface* d,
+			lt::storage_holder const& t,
+			lt::io_context& ioc,
+			int& outstanding) {
+			std::vector<char> write_buffer(default_block_size * 2);
+			aux::random_bytes(write_buffer);
+
+			peer_request const req0{0_piece, 0, default_block_size};
+			peer_request const req1{0_piece, default_block_size, default_block_size};
+
+			++outstanding;
+			d->async_write(t, req0, write_buffer.data(), {}, write_handler(outstanding));
+			++outstanding;
+			d->async_write(
+				t, req1, write_buffer.data() + default_block_size, {}, write_handler(outstanding));
+			d->submit_jobs();
+			sync(ioc, outstanding);
+
+			// a fresh connection's first request for a piece, with an
+			// established read-ahead window: exercises the flag end to end
+			// without disrupting the read it rides along with. the hint names
+			// the piece's second block, the only one past the request
+			++outstanding;
+			d->async_read(t,
+				req0,
+				read_handler(outstanding, write_buffer.data()),
+				disk_interface::new_piece_hint,
+				read_ahead_hint{1, 1});
+			d->submit_jobs();
+			sync(ioc, outstanding);
+		});
+}
+
 TORRENT_TEST(iovec_bufs)
 {
 	span<char const> iov[10];
@@ -3695,8 +3770,8 @@ static void test_write_vec_partfile(
 	if (ec) print_error("write", wret, ec);
 
 	std::vector<char> read_buf(static_cast<std::size_t>(ps));
-	int const rret = s->read(set, read_buf, 0_piece, 0
-		, aux::open_mode::read_only, disk_job_flags_t{}, ec);
+	int const rret =
+		s->read(set, read_buf, 0_piece, 0, aux::open_mode::read_only, disk_job_flags_t{}, {}, ec);
 	TEST_EQUAL(rret, ps);
 	TEST_CHECK(!ec);
 	if (ec) print_error("read", rret, ec);
@@ -3718,3 +3793,197 @@ TORRENT_TEST(pread_write_vec_partfile_multi_buf)
 		test_write_vec_partfile({{1, 1_pri}, {2, 0_pri}, {1, 1_pri}}, sm);
 	}
 }
+
+// a hint starting at the end of the torrent has nothing to advise on.
+// the predictor never produces one, but the function takes raw block
+// indices and must not run off the end of the file list
+TORRENT_TEST(read_ahead_range_end_of_torrent)
+{
+	using namespace lt;
+	file_storage fs;
+	int const ps = 0x8000;
+	fs.add_file_borrow({}, "single", ps + 0x6000);
+	fs.set_piece_length(ps);
+	fs.set_num_pieces(aux::calc_num_pieces(fs));
+	TEST_EQUAL(fs.num_pieces(), 2);
+
+	aux::vector<download_priority_t, file_index_t> const prio;
+	auto const no_part = [](file_index_t) { return false; };
+	piece_index_t const last(1);
+
+	// the last piece is 0x6000 bytes: one full block and one half block
+	auto const at_end = aux::get_read_ahead_range(fs, prio, no_part, last, {2, 1});
+	TEST_CHECK(!at_end.has_value());
+
+	auto const mid = aux::get_read_ahead_range(fs, prio, no_part, last, {1, 1});
+	TEST_CHECK(mid.has_value());
+	if (mid)
+	{
+		TEST_EQUAL(mid->file_index, file_index_t(0));
+		TEST_EQUAL(mid->offset, ps + 0x4000);
+		TEST_EQUAL(mid->size, 0x2000);
+	}
+}
+
+#if TORRENT_HAS_SYMLINK
+namespace {
+
+bool exists_no_follow(std::string const& p)
+{
+	file_status s;
+	error_code ec;
+	stat_file(p, &s, ec, dont_follow_links);
+	return !ec;
+}
+
+}
+
+TORRENT_TEST(target_traverses_symlink)
+{
+	std::string const root = absolute("traverses_symlink");
+	delete_dirs(root);
+
+	error_code ec;
+	create_directories(combine_path(root, "real/sub"), ec);
+	TEST_CHECK(!ec);
+	create_directories(combine_path(root, "t/sub"), ec);
+	TEST_CHECK(!ec);
+	std::string const real = combine_path(root, "real");
+	std::string const link_dir = combine_path(root, "link-dir");
+	storage_error se;
+	aux::create_symlink("t", link_dir, se);
+	TEST_CHECK(!se);
+
+	std::string const link = combine_path(link_dir, "link");
+	std::string const sub_link = combine_path(link_dir, "sub/link");
+	std::string const real_sub_link = combine_path(real, "sub/link");
+
+	// only directories the target steps out of are checked
+	TEST_CHECK(!aux::target_traverses_symlink("", link));
+	TEST_CHECK(!aux::target_traverses_symlink("file", link));
+	TEST_CHECK(!aux::target_traverses_symlink("sub/file", link));
+	TEST_CHECK(!aux::target_traverses_symlink("../file", sub_link));
+
+	// real directories
+	TEST_CHECK(!aux::target_traverses_symlink("../file", real_sub_link));
+	TEST_CHECK(!aux::target_traverses_symlink("../../file", real_sub_link));
+	TEST_CHECK(!aux::target_traverses_symlink("../../real/file", real_sub_link));
+
+	// stepping out of the symlink
+	TEST_CHECK(aux::target_traverses_symlink("../file", link));
+	TEST_CHECK(aux::target_traverses_symlink("../../file", sub_link));
+	TEST_CHECK(aux::target_traverses_symlink("../t/file", link));
+
+	// a directory that can't be inspected is assumed to be a symlink
+	TEST_CHECK(aux::target_traverses_symlink("../file", combine_path(root, "missing/link")));
+}
+
+// the target of a symlink is relative to the lexical path of the link. If one
+// of the directories the target steps out of (with "..") is a symlink on disk,
+// the link would point somewhere else
+TORRENT_TEST(create_symlink_through_symlink)
+{
+	std::string const root = absolute("symlink_through_symlink");
+	delete_dirs(root);
+
+	error_code ec;
+	create_directories(combine_path(root, "t"), ec);
+	TEST_CHECK(!ec);
+
+	std::string const dir = combine_path(root, "a/b");
+	storage_error se;
+	aux::create_symlink("../../t", combine_path(dir, "link-dir"), se);
+	TEST_CHECK(!se);
+
+	// this would be created as "t/link"
+	aux::create_symlink("../../../file", combine_path(dir, "link-dir/link"), se);
+	TEST_CHECK(se.ec == boost::system::errc::too_many_symbolic_link_levels);
+	TEST_CHECK(se.operation == operation_t::symlink);
+	TEST_CHECK(!exists_no_follow(combine_path(root, "t/link")));
+
+	// the same is true one directory further down
+	se = storage_error();
+	aux::create_symlink("../../../../file", combine_path(dir, "link-dir/sub/link"), se);
+	TEST_CHECK(se.ec == boost::system::errc::too_many_symbolic_link_levels);
+	TEST_CHECK(!exists_no_follow(combine_path(root, "t/sub/link")));
+
+	// targets that don't step out of the symlinked directory are not affected
+	se = storage_error();
+	aux::create_symlink("file", combine_path(dir, "link-dir/link"), se);
+	TEST_CHECK(!se);
+	aux::create_symlink("../file", combine_path(dir, "link-dir/sub/link"), se);
+	TEST_CHECK(!se);
+
+	// and neither are links in actual directories
+	aux::create_symlink("../../../file", combine_path(dir, "dir/link"), se);
+	TEST_CHECK(!se);
+}
+
+// In the first torrent "a/b/L" is a symlink to a directory closer to the root.
+// In the second torrent, with the same name, it's a directory containing a
+// symlink. Both are valid on their own
+template <typename StorageType>
+void test_symlink_through_other_torrents_symlink()
+{
+	std::string const test_path = absolute("symlink_overlap");
+	delete_dirs(test_path);
+
+	file_storage fs1;
+	fs1.set_piece_length(0x4000);
+	fs1.add_file_borrow({}, "test/data", 0x4000);
+	// an empty file is created up-front, along with its directory
+	fs1.add_file_borrow({}, "test/t/empty", 0);
+	fs1.add_file_borrow({}, "test/a/b/L", 0, file_storage::flag_symlink, 0, "t");
+	fs1.set_num_pieces(1);
+
+	file_storage fs2;
+	fs2.set_piece_length(0x4000);
+	fs2.add_file_borrow({}, "test/data", 0x4000);
+	fs2.add_file_borrow({}, "test/a/b/L/link", 0, file_storage::flag_symlink, 0, "data");
+	fs2.set_num_pieces(1);
+
+	typename file_pool_type<StorageType>::type fp;
+	aux::session_settings set;
+	aux::vector<download_priority_t, file_index_t> priorities;
+	renamed_files rf1;
+	renamed_files rf2;
+
+	storage_params p1{
+		fs1, rf1, test_path, {}, storage_mode_sparse, priorities, sha1_hash{}, true, false};
+	auto s1 = make_storage<StorageType>(p1, fp);
+	storage_error se;
+	s1->initialize(set, se);
+	TEST_CHECK(!se);
+
+	error_code ec;
+	TEST_CHECK(is_directory(combine_path(test_path, "test/a/b/L"), ec));
+
+	storage_params p2{
+		fs2, rf2, test_path, {}, storage_mode_sparse, priorities, sha1_hash{}, true, false};
+	auto s2 = make_storage<StorageType>(p2, fp);
+	s2->initialize(set, se);
+	TEST_CHECK(!se);
+
+	// the link would have been created in "test/t", where its target resolves
+	// to a different file
+	TEST_CHECK(!exists_no_follow(combine_path(test_path, "test/t/link")));
+	TEST_CHECK(!exists_no_follow(combine_path(test_path, "test/a/b/L/link")));
+}
+
+#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
+TORRENT_TEST(symlink_through_other_torrents_symlink_mmap)
+{
+	test_symlink_through_other_torrents_symlink<mmap_storage>();
+}
+#endif
+
+TORRENT_TEST(symlink_through_other_torrents_symlink_posix)
+{
+	test_symlink_through_other_torrents_symlink<posix_storage>();
+}
+
+TORRENT_TEST(symlink_through_other_torrents_symlink_pread)
+{
+	test_symlink_through_other_torrents_symlink<pread_storage>();
+}
+#endif // TORRENT_HAS_SYMLINK

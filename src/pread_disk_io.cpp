@@ -20,6 +20,7 @@ see LICENSE file.
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/units.hpp"
+#include "libtorrent/flags.hpp"
 #include "libtorrent/hasher.hpp"
 #include "libtorrent/aux_/platform_util.hpp" // for set_thread_name
 #include "libtorrent/aux_/disk_job_pool.hpp"
@@ -39,6 +40,7 @@ see LICENSE file.
 #include "libtorrent/aux_/storage_utils.hpp"
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -55,11 +57,10 @@ aux::open_mode_t file_mode_for_job(aux::pread_disk_job* j)
 #if TORRENT_USE_ASSERTS
 bool valid_flags(disk_job_flags_t const flags)
 {
-	return (flags & ~(disk_interface::force_copy
-			| disk_interface::sequential_access
-			| disk_interface::volatile_read
-			| disk_interface::v1_hash
-			| disk_interface::flush_piece))
+	return (flags
+			   & ~(disk_interface::force_copy | disk_interface::sequential_access
+				   | disk_interface::volatile_read | disk_interface::v1_hash
+				   | disk_interface::flush_piece | disk_interface::new_piece_hint))
 		== disk_job_flags_t{};
 }
 #endif
@@ -101,6 +102,34 @@ status_t translate_error(aux::disk_job* j, Fun f)
 	}
 }
 
+using add_job_flags_t = flags::bitfield_flag<std::uint8_t, struct add_job_flags_tag>;
+
+namespace add_job_flags {
+// called from outside pread_disk_io. With no disk threads, only the top level
+// add_job() call drains the queue inline.
+constexpr add_job_flags_t user_add = 0_bit;
+// jump ahead of whatever's already queued (but behind anything already
+// executing). See job::willneed.
+constexpr add_job_flags_t priority = 1_bit;
+}
+
+// a shorter new-piece hint isn't worth a job of its own, it rides along
+// on the read instead. Unless it runs to the end of the piece: then it's
+// all there is to prefetch, and pieces too small for a hint this long
+// would otherwise never get the head start
+constexpr int min_hint_job_blocks = 8;
+
+bool worth_hint_job(
+	aux::pread_storage const& st, piece_index_t const piece, read_ahead_hint const read_ahead)
+{
+	if (read_ahead.num_blocks >= min_hint_job_blocks)
+		return true;
+	// mirrors torrent::piece_size_for_req(), which sized the hint
+	int const piece_size = st.v1() ? st.files().piece_size(piece) : st.files().piece_size2(piece);
+	return read_ahead.first_block + read_ahead.num_blocks
+		>= aux::ceil_div(piece_size, default_block_size);
+}
+
 } // anonymous namespace
 
 // this is a singleton consisting of the thread and a queue
@@ -120,9 +149,11 @@ struct TORRENT_EXTRA_EXPORT pread_disk_io final
 
 	void abort(bool wait) override;
 
-	void async_read(storage_index_t storage, peer_request const& r
-		, std::function<void(disk_buffer_holder, storage_error const&)> handler
-		, disk_job_flags_t flags = {}) override;
+	void async_read(storage_index_t storage,
+		peer_request const& r,
+		std::function<void(disk_buffer_holder, storage_error const&)> handler,
+		disk_job_flags_t flags = {},
+		read_ahead_hint read_ahead = {}) override;
 	bool async_write(storage_index_t storage, peer_request const& r
 		, char const* buf, std::shared_ptr<disk_observer> o
 		, std::function<void(storage_error const&)> handler
@@ -185,6 +216,7 @@ struct TORRENT_EXTRA_EXPORT pread_disk_io final
 	status_t do_job(aux::job::stop_torrent& a, aux::pread_disk_job* j);
 	status_t do_job(aux::job::file_priority& a, aux::pread_disk_job* j);
 	status_t do_job(aux::job::clear_piece& a, aux::pread_disk_job* j);
+	status_t do_job(aux::job::willneed& a, aux::pread_disk_job* j);
 
 private:
 
@@ -240,8 +272,10 @@ private:
 	void perform_job(aux::pread_disk_job* j, jobqueue_t& completed_jobs);
 
 	// this queues up another job to be submitted
-	void add_job(aux::pread_disk_job* j, bool user_add = true);
-	void add_fence_job(aux::pread_disk_job* j, bool user_add = true);
+	void add_job(aux::pread_disk_job* j, add_job_flags_t flags = add_job_flags::user_add);
+	bool admit_job(aux::pread_disk_job* j);
+	void queue_job(aux::pread_disk_job* j, add_job_flags_t flags = add_job_flags::user_add);
+	void add_fence_job(aux::pread_disk_job* j, add_job_flags_t flags = add_job_flags::user_add);
 
 	void execute_job(aux::pread_disk_job* j);
 	void immediate_execute();
@@ -266,9 +300,9 @@ private:
 
 	// set to true once we start shutting down. Guarded by m_job_mutex: it's
 	// written, and read by the disk threads, under the mutex. The lock-free
-	// reads (in add_job(), add_fence_job() and the destructor) only run on the
-	// network thread (the only writer's thread) or after the disk threads have
-	// exited, so they don't race with the write.
+	// reads (in admit_job(), async_write(), add_fence_job() and the
+	// destructor) only run on the network thread (the only writer's thread) or
+	// after the disk threads have exited, so they don't race with the write.
 	bool m_abort = false;
 
 	// this is a counter of how many threads are currently running.
@@ -544,8 +578,8 @@ status_t pread_disk_io::do_job(aux::job::partial_read& a, aux::pread_disk_job* j
 
 	span<char> const b = {a.buf.data() + a.buffer_offset, a.buffer_size};
 
-	int const ret = j->storage->read(m_settings, b
-		, a.piece, a.offset, file_mode_for_job(j), j->flags, j->error);
+	int const ret = j->storage->read(
+		m_settings, b, a.piece, a.offset, file_mode_for_job(j), j->flags, {}, j->error);
 
 	TORRENT_ASSERT(ret >= 0 || j->error.ec);
 	TORRENT_UNUSED(ret);
@@ -579,8 +613,8 @@ status_t pread_disk_io::do_job(aux::job::read& a, aux::pread_disk_job* j)
 	aux::open_mode_t const file_mode = file_mode_for_job(j);
 	span<char> const b = {a.buf.data(), a.buffer_size};
 
-	int const ret = j->storage->read(m_settings, b
-		, a.piece, a.offset, file_mode, j->flags, j->error);
+	int const ret = j->storage->read(
+		m_settings, b, a.piece, a.offset, file_mode, j->flags, a.read_ahead, j->error);
 
 	TORRENT_ASSERT(ret >= 0 || j->error.ec);
 	TORRENT_UNUSED(ret);
@@ -628,9 +662,16 @@ void pread_disk_io::execute_read_batch(jobqueue_t jobs)
 
 		auto& a0 = std::get<aux::job::read>(j0->action);
 		auto const start_time = aux::steady_clock::now();
+		read_ahead_hint const read_ahead = aux::batch_read_ahead(jobs);
 
-		int const r = j0->storage->readv(
-			m_settings, iovec, a0.piece, a0.offset, file_mode_for_job(j0), j0->flags, j0->error);
+		int const r = j0->storage->readv(m_settings,
+			iovec,
+			a0.piece,
+			a0.offset,
+			file_mode_for_job(j0),
+			j0->flags,
+			read_ahead,
+			j0->error);
 
 		TORRENT_ASSERT(r >= 0 || j0->error.ec);
 		TORRENT_UNUSED(r);
@@ -679,9 +720,11 @@ status_t pread_disk_io::do_job(aux::job::write&, aux::pread_disk_job*)
 	return {};
 }
 
-void pread_disk_io::async_read(storage_index_t storage, peer_request const& r
-	, std::function<void(disk_buffer_holder, storage_error const&)> handler
-	, disk_job_flags_t const flags)
+void pread_disk_io::async_read(storage_index_t storage,
+	peer_request const& r,
+	std::function<void(disk_buffer_holder, storage_error const&)> handler,
+	disk_job_flags_t const flags,
+	read_ahead_hint const read_ahead)
 {
 	TORRENT_ASSERT(valid_flags(flags));
 	TORRENT_ASSERT(r.length <= default_block_size);
@@ -698,6 +741,28 @@ void pread_disk_io::async_read(storage_index_t storage, peer_request const& r
 		return;
 	}
 
+	// a hint job parked behind a fence is reposted in order, just ahead of
+	// its read, so it would gain nothing. Leave the hint on the read instead.
+	// A fence is only raised on this thread, so has_fence() can't miss one
+	bool const issued_hint_job = read_ahead.num_blocks > 0
+		&& bool(flags & disk_interface::new_piece_hint) && !m_torrents[storage]->has_fence()
+		&& worth_hint_job(*m_torrents[storage], r.piece, read_ahead);
+	if (issued_hint_job)
+	{
+		// gives the kernel a head start on the piece transition without
+		// waiting behind whatever else is already queued. posix_fadvise()
+		// is not the cheap, non-blocking call its name suggests, so this
+		// runs as its own job on a disk thread rather than inline here on
+		// the network thread; jumping the queue (but not the fence, nor
+		// anything already executing) is what makes the head start real.
+		aux::pread_disk_job* const hint_job = m_job_pool.allocate_job<aux::job::willneed>(
+			disk_job_flags_t{}, m_torrents[storage]->shared_from_this(), r.piece, read_ahead);
+		add_job(hint_job, add_job_flags::user_add | add_job_flags::priority);
+	}
+	// the hint job already covers the window, so the read must not advise
+	// it a second time
+	read_ahead_hint const job_hint = issued_hint_job ? read_ahead_hint{} : read_ahead;
+
 	// async_read() does not consult the cache itself. It posts a read job that
 	// carries the request verbatim -- including an unaligned start that spans two
 	// blocks -- and lets add_job() funnel it. A job arriving while a fence is up
@@ -705,15 +770,14 @@ void pread_disk_io::async_read(storage_index_t storage, peer_request const& r
 	// can never bypass the fence and read stale data ahead of a queued write.
 	// prepare_read() is the single point where the cache decides whether a read is
 	// served from the cache, turned into a partial_read, or read from disk.
-	aux::pread_disk_job* j = m_job_pool.allocate_job<aux::job::read>(
-		flags,
+	aux::pread_disk_job* j = m_job_pool.allocate_job<aux::job::read>(flags,
 		m_torrents[storage]->shared_from_this(),
 		std::move(handler),
 		disk_buffer_holder{},
 		std::uint16_t(r.length), // buffer_size
 		r.piece,
-		r.start // offset
-	);
+		r.start, // offset
+		job_hint);
 
 	add_job(j);
 }
@@ -936,30 +1000,29 @@ void pread_disk_io::kick_write_hashers()
 
 	jobqueue_t completed;
 	jobqueue_t retry;
-	m_cache.kick_pending_hashers(completed, retry);
+	auto const on_clear = [&](jobqueue_t aborted, aux::disk_job* clear) {
+		clear_piece_jobs(std::move(aborted), clear, completed);
+	};
+	m_cache.kick_pending_hashers(completed, retry, on_clear);
 	m_cache.drain_v2_hash_queue(
 		[](std::shared_ptr<aux::pread_storage> const& st,
 			piece_index_t const p,
 			int const block,
 			sha256_hash const& h) {
-			if (st) st->store_precomputed_v2(p, block, h);
+			if (st)
+				st->store_precomputed_v2(p, block, h);
 		},
 		retry,
-		[&](jobqueue_t aborted, aux::disk_job* clear) {
-			clear_piece_jobs(std::move(aborted), clear, completed);
-		});
+		on_clear);
 	if (!completed.empty()) add_completed_jobs(std::move(completed));
 	while (!retry.empty())
 	{
 		auto* j = static_cast<aux::pread_disk_job*>(retry.pop_front());
-		// a retry hash job that already went through is_blocked() (in_progress is
-		// set, e.g. it arrived from the fence backlog) must not be re-registered
-		// with the fence -- run it directly. With no hash threads everything runs
-		// inline here anyway. Otherwise it's a fresh job; add_job() handles it.
-		if (j->state & aux::disk_job::in_progress)
-			execute_job(j);
-		else
-			add_job(j);
+		// a job hung on a piece already passed the fence gate in async_hash() or
+		// do_job(hash), so it is counted and must not be re-registered with the
+		// fence
+		TORRENT_ASSERT(j->state & aux::disk_job::in_progress);
+		queue_job(j);
 	}
 }
 
@@ -1034,6 +1097,14 @@ void pread_disk_io::async_hash(storage_index_t const storage
 		sha1_hash{}
 	);
 
+	// pass the fence gate before consulting the cache. try_hash_piece() may
+	// hang the job on the cached_piece_entry for the hasher thread to post
+	// later; that job must count as outstanding on the storage like any other,
+	// or a stop_torrent fence could run (and the storage be removed) while the
+	// job is still parked in the cache, to be revived by the hasher afterwards.
+	if (!admit_job(j))
+		return;
+
 	aux::disk_cache::hash_result const ret = m_cache.try_hash_piece({j->storage->storage_index(), piece}, j);
 
 	// if we have already computed the piece hash, just post the completion
@@ -1063,7 +1134,7 @@ void pread_disk_io::async_hash(storage_index_t const storage
 		if (need_disk_fallback)
 		{
 			DLOG("async_hash: v2 hashes incomplete, falling back to do_job(hash)\n");
-			add_job(j);
+			queue_job(j);
 			return;
 		}
 
@@ -1082,7 +1153,7 @@ void pread_disk_io::async_hash(storage_index_t const storage
 	if (ret == aux::disk_cache::job_queued)
 		return;
 
-	add_job(j);
+	queue_job(j);
 }
 
 void pread_disk_io::async_hash2(storage_index_t const storage
@@ -1461,7 +1532,7 @@ status_t pread_disk_io::do_job(aux::job::hash& a, aux::pread_disk_job* j)
 		span<char> const buf_span{buf.get(), read_len};
 
 		j->error.ec.clear();
-		j->storage->read(m_settings, buf_span, a.piece, 0, file_mode, j->flags, j->error);
+		j->storage->read(m_settings, buf_span, a.piece, 0, file_mode, j->flags, {}, j->error);
 
 		if (!j->error.ec)
 		{
@@ -1759,9 +1830,17 @@ status_t pread_disk_io::do_job(aux::job::clear_piece& a, aux::pread_disk_job* j)
 	return {};
 }
 
-
-void pread_disk_io::add_fence_job(aux::pread_disk_job* j, bool const user_add)
+status_t pread_disk_io::do_job(aux::job::willneed& a, aux::pread_disk_job* j)
 {
+	j->storage->issue_read_ahead(m_settings, a.piece, a.read_ahead, file_mode_for_job(j));
+	return {};
+}
+
+void pread_disk_io::add_fence_job(aux::pread_disk_job* j, add_job_flags_t const flags)
+{
+	// a fence job can't jump the queue, it has to wait for the outstanding jobs
+	TORRENT_ASSERT(!(flags & add_job_flags::priority));
+
 	// if this happens, it means we started to shut down
 	// the disk threads too early. We have to post all jobs
 	// before the disk threads are shut down
@@ -1806,10 +1885,14 @@ void pread_disk_io::add_fence_job(aux::pread_disk_job* j, bool const user_add)
 	// immediate_execute() below). Gate on the generic pool being empty, not on
 	// num_threads(): with hash threads but no generic threads, interrupt() above
 	// is a no-op and nothing would ever flush the storage, deadlocking the fence.
-	if (m_generic_threads.max_threads() == 0 && user_add) immediate_execute();
+	if (m_generic_threads.max_threads() == 0 && (flags & add_job_flags::user_add))
+		immediate_execute();
 }
 
-void pread_disk_io::add_job(aux::pread_disk_job* j, bool const user_add)
+// true if j passed the fence gate and is counted as outstanding on its
+// storage. Otherwise j was aborted or parked behind a fence, and is no longer
+// owned by the caller.
+bool pread_disk_io::admit_job(aux::pread_disk_job* j)
 {
 	TORRENT_ASSERT(!j->storage || j->storage->files().is_valid());
 	TORRENT_ASSERT(j->next == nullptr);
@@ -1822,11 +1905,12 @@ void pread_disk_io::add_job(aux::pread_disk_job* j, bool const user_add)
 #endif
 	// if this happens, it means we started to shut down
 	// the disk threads too early. We have to post all jobs
-	// before the disk threads are shut down
+	// before the disk threads are shut down. is_blocked() has not run, so j is
+	// not in_progress and must not be job_complete()d, abort it directly.
 	if (m_abort)
 	{
 		m_completed_jobs.abort_job(m_ios, j);
-		return;
+		return false;
 	}
 
 	TORRENT_ASSERT(!(j->state & aux::disk_job::in_progress));
@@ -1845,8 +1929,15 @@ void pread_disk_io::add_job(aux::pread_disk_job* j, bool const user_add)
 		DLOG("blocked job: %s (torrent: %d total: %d)\n"
 			, print_job(*j).c_str(), j->storage ? j->storage->num_blocked() : 0
 			, int(m_stats_counters[counters::blocked_disk_jobs]));
-		return;
+		return false;
 	}
+	return true;
+}
+
+void pread_disk_io::add_job(aux::pread_disk_job* j, add_job_flags_t const flags)
+{
+	if (!admit_job(j))
+		return;
 
 	// is_blocked() returned false, so the fence (if there was one) is down. The
 	// fence is only lowered after job_complete() has reposted every blocked job
@@ -1865,18 +1956,28 @@ void pread_disk_io::add_job(aux::pread_disk_job* j, bool const user_add)
 		return;
 	}
 
+	queue_job(j, flags);
+}
+
+// enqueue a job that has already passed the fence gate (is_blocked() returned
+// false, or the job carries no storage)
+void pread_disk_io::queue_job(aux::pread_disk_job* j, add_job_flags_t const flags)
+{
 	std::unique_lock<std::mutex> l(m_job_mutex);
 
 	TORRENT_ASSERT((j->state & aux::disk_job::in_progress) || !j->storage);
 
 	auto& q = pool_for_job(j);
-	q.push_back(j);
+	if (flags & add_job_flags::priority)
+		q.push_priority(j);
+	else
+		q.push_back(j);
 	l.unlock();
 	// if we literally have 0 disk threads, we have to execute the jobs
 	// immediately. If add job is called internally by the pread_disk_io,
 	// we need to defer executing it. We only want the top level to loop
 	// over the job queue (as is done below)
-	if (q.max_threads() == 0 && user_add)
+	if (q.max_threads() == 0 && (flags & add_job_flags::user_add))
 		immediate_execute();
 }
 
@@ -2183,19 +2284,21 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			l.unlock();
 			jobqueue_t completed;
 			jobqueue_t retry;
-			bool const needs_flush = m_cache.kick_pending_hashers(completed, retry);
+			auto const on_clear = [&](jobqueue_t aborted, aux::disk_job* clear) {
+				clear_piece_jobs(std::move(aborted), clear, completed);
+			};
+			bool const needs_flush = m_cache.kick_pending_hashers(completed, retry, on_clear);
 
 			m_cache.drain_v2_hash_queue(
 				[](std::shared_ptr<aux::pread_storage> const& st,
 					piece_index_t const piece,
 					int const block,
 					sha256_hash const& h) {
-					if (st) st->store_precomputed_v2(piece, block, h);
+					if (st)
+						st->store_precomputed_v2(piece, block, h);
 				},
 				retry,
-				[&](jobqueue_t aborted, aux::disk_job* clear) {
-					clear_piece_jobs(std::move(aborted), clear, completed);
-				});
+				on_clear);
 			add_completed_jobs(std::move(completed));
 
 			l.lock();
@@ -2209,20 +2312,11 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 					, print_job(*j).c_str()
 					, j->storage ? j->storage->num_outstanding_jobs() : 0);
 
-				// Only register with the fence if this job hasn't already gone
-				// through is_blocked() (i.e. it arrived via try_hash_piece() ->
-				// job_queued, not via hash_piece() -> deferred where in_progress
-				// is already set). Calling is_blocked() on a job that already has
-				// in_progress set would double-increment m_outstanding_jobs and
-				// would deadlock any pending fence.
-				if (j->storage && !(j->state & aux::disk_job::in_progress)
-					&& j->storage->is_blocked(j, m_stats_counters))
-				{
-					DLOG("blocked job: %s (torrent: %d total: %d)\n"
-						, print_job(*j).c_str(), j->storage ? j->storage->num_blocked() : 0
-						, int(m_stats_counters[counters::blocked_disk_jobs]));
-					continue;
-				}
+				// a job hung on a piece already passed the fence gate in
+				// async_hash() or do_job(hash), so it is counted. Calling
+				// is_blocked() again would double-count it and deadlock any
+				// pending fence.
+				TORRENT_ASSERT(j->state & aux::disk_job::in_progress);
 				m_hash_threads.push_back(j);
 			}
 

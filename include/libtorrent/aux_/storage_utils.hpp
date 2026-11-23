@@ -14,6 +14,7 @@ see LICENSE file.
 #include <cstdint>
 #include <string>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "libtorrent/config.hpp"
@@ -21,11 +22,13 @@ see LICENSE file.
 #include "libtorrent/span.hpp"
 #include "libtorrent/units.hpp"
 #include "libtorrent/bitfield.hpp"
-#include "libtorrent/disk_interface.hpp" // for status_t
+#include "libtorrent/disk_interface.hpp" // for status_t, read_ahead_hint
+#include "libtorrent/file_storage.hpp" // for file_slice
 #include "libtorrent/session_types.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/aux_/disk_job.hpp"
 #include "libtorrent/aux_/disk_io_thread_pool.hpp"
+#include "libtorrent/string_view.hpp"
 
 namespace libtorrent::aux {
 
@@ -99,6 +102,20 @@ namespace libtorrent::aux {
 		std::function<bool(file_index_t)> const& use_partfile,
 		std::function<bool(piece_index_t)> const& partfile_has_piece);
 
+	// computes the file byte range to speculatively advise the OS to
+	// prefetch for a read-ahead hint in piece, truncated to the rest of
+	// whichever file the hint starts in. the hint is expected to already
+	// be bounded to the piece; this only clamps to the file, since piece
+	// and file boundaries don't generally coincide. returns nullopt if
+	// there's nothing to advise on: a pad file, or a skipped, zero-priority
+	// file served from the part file, neither of which have real on-disk
+	// data at this location
+	TORRENT_EXTRA_EXPORT std::optional<file_slice> get_read_ahead_range(file_storage const& fs,
+		aux::vector<download_priority_t, file_index_t> const& file_priority,
+		std::function<bool(file_index_t)> const& use_partfile,
+		piece_index_t piece,
+		read_ahead_hint read_ahead);
+
 	TORRENT_EXTRA_EXPORT int read_zeroes(span<char> bufs);
 
 	TORRENT_EXTRA_EXPORT int hash_zeroes(hasher& ph, std::int64_t size);
@@ -117,6 +134,13 @@ namespace libtorrent::aux {
 		std::string const& target
 		, std::string const& link
 		, storage_error& ec);
+
+#if TORRENT_HAS_SYMLINK
+	// each leading ".." of target steps out of one directory of the link's
+	// path. The target only resolves as intended if none of those directories
+	// is a symlink on disk
+	TORRENT_EXTRA_EXPORT bool target_traverses_symlink(string_view target, string_view link);
+#endif
 
 	TORRENT_EXTRA_EXPORT void move_file(
 		std::string const& f, std::string const& newf, storage_error& se);
@@ -162,6 +186,12 @@ namespace libtorrent::aux {
 			return true;
 		});
 	}
+
+	// the union of the read_ahead hints of a batch built by
+	// collect_read_batch(), minus the blocks the batch itself reads. Those are
+	// resident once the read returns, and advising them again would eat into
+	// the kernel's per-call read-ahead cap.
+	TORRENT_EXTRA_EXPORT read_ahead_hint batch_read_ahead(jobqueue_t const& batch);
 }
 
 #endif

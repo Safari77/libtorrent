@@ -14,7 +14,9 @@ see LICENSE file.
 
 #include "libtorrent/aux_/storage_utils.hpp"
 #include "libtorrent/file_storage.hpp"
+#include "libtorrent/piece_block.hpp" // for torrent_byte_offset
 #include "libtorrent/aux_/alloca.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/session.hpp" // for session::delete_files
 #include "libtorrent/aux_/stat_cache.hpp"
@@ -26,10 +28,13 @@ see LICENSE file.
 
 #if TORRENT_HAS_SYMLINK
 #include <unistd.h> // for symlink()
+#include <fcntl.h> // for openat()
+#include "libtorrent/aux_/file_descriptor.hpp"
 #endif
 
 #include <set>
 #include <algorithm>
+#include <limits>
 
 namespace libtorrent { namespace aux {
 
@@ -527,6 +532,35 @@ void clear_missing_pieces(filenames const& fs,
 
 }
 
+std::optional<file_slice> get_read_ahead_range(file_storage const& fs,
+	aux::vector<download_priority_t, file_index_t> const& file_priority,
+	std::function<bool(file_index_t)> const& use_partfile,
+	piece_index_t const piece,
+	read_ahead_hint const read_ahead)
+{
+	TORRENT_ASSERT(read_ahead.num_blocks > 0);
+	std::int64_t const torrent_offset =
+		torrent_byte_offset(piece, read_ahead.first_block * default_block_size, fs.piece_length());
+	if (torrent_offset >= fs.total_size())
+		return std::nullopt;
+	file_index_t const file_index = fs.file_index_at_offset(torrent_offset);
+
+	// pad files have no real content to advise on, and files served from
+	// the part file (skipped, zero-priority files) have no corresponding
+	// on-disk data at this location either
+	if (fs.pad_file_at(file_index))
+		return std::nullopt;
+	if (file_index < file_priority.end_index() && file_priority[file_index] == dont_download
+		&& use_partfile(file_index))
+		return std::nullopt;
+
+	std::int64_t const file_offset = torrent_offset - fs.file_offset(file_index);
+	std::int64_t const file_bytes_left = fs.file_size(file_index) - file_offset;
+	std::int64_t const len = std::min<std::int64_t>(
+		std::int64_t(read_ahead.num_blocks) * default_block_size, file_bytes_left);
+	return file_slice{file_index, file_offset, len};
+}
+
 typed_bitfield<piece_index_t> check_pieces(filenames const& fs,
 	aux::vector<download_priority_t, file_index_t> const& file_priority,
 	stat_cache& stat,
@@ -807,6 +841,10 @@ typed_bitfield<piece_index_t> check_pieces(filenames const& fs,
 					std::string const target = lexically_relative(
 						parent_path(fs.file_path(file_index)), fs.symlink(file_index));
 					create_link(target, path, ec);
+					// create_symlink() refuses links whose target would not
+					// resolve to the intended file. Skip it, rather than failing
+					if (ec.ec == boost::system::errc::too_many_symbolic_link_levels)
+						ec = storage_error();
 					if (ec.ec)
 					{
 						ec.file(file_index);
@@ -830,14 +868,69 @@ typed_bitfield<piece_index_t> check_pieces(filenames const& fs,
 		}
 	}
 
+#if TORRENT_HAS_SYMLINK
+	bool target_traverses_symlink(string_view const target, string_view const link)
+	{
+		string_view const link_dir = rsplit_path(link).first;
+		string_view top = link_dir;
+		auto t = lsplit_path(target);
+		for (; t.first == ".."; t = lsplit_path(t.second))
+		{
+			if (top.empty())
+				return true;
+			top = rsplit_path(top).first;
+		}
+#if TORRENT_USE_ASSERTS
+		// symlink paths are sanitized and never contain "..", the only ones
+		// are the leading ones that make the target relative to the link
+		for (; !t.first.empty(); t = lsplit_path(t.second))
+			TORRENT_ASSERT(t.first != "..");
+#endif
+		if (top.size() == link_dir.size())
+			return false;
+
+		// opening each directory relative to its parent resolves one path
+		// element per level, stat() on each level would resolve the whole path
+		std::string const base = !top.empty() ? std::string(top)
+			: link_dir.front() == '/'		  ? std::string("/")
+											  : std::string(".");
+		file_descriptor dir = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (dir.fd() < 0)
+			return true;
+
+		string_view rest = link_dir.substr(top.size());
+		while (!rest.empty())
+		{
+			string_view name;
+			std::tie(name, rest) = lsplit_path(rest);
+			if (name.empty())
+				continue;
+			dir = ::openat(dir.fd(),
+				std::string(name).c_str(),
+				O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (dir.fd() < 0)
+				return true;
+		}
+		return false;
+	}
+#endif
+
 	void create_symlink(std::string const& target, std::string const& link, storage_error& ec)
 	{
 #if TORRENT_HAS_SYMLINK
 		create_directories(parent_path(link), ec.ec);
 		if (ec)
 		{
-			ec.ec = error_code(errno, generic_category());
 			ec.operation = operation_t::mkdir;
+			return;
+		}
+		// this must run after creating the directories, to check the ones the
+		// link will actually be created in
+		if (target_traverses_symlink(target, link))
+		{
+			ec.ec = boost::system::errc::make_error_code(
+				boost::system::errc::too_many_symbolic_link_levels);
+			ec.operation = operation_t::symlink;
 			return;
 		}
 		if (::symlink(target.c_str(), link.c_str()) != 0)
@@ -899,4 +992,26 @@ typed_bitfield<piece_index_t> check_pieces(filenames const& fs,
 			se.operation = operation_t::file_rename;
 	}
 
+	read_ahead_hint batch_read_ahead(jobqueue_t const& batch)
+	{
+		TORRENT_ASSERT(!batch.empty());
+		int hint_first = std::numeric_limits<int>::max();
+		int hint_end = 0;
+		int batch_end = 0;
+		for (auto it = batch.iterate(); it.get(); it.next())
+		{
+			auto const& a = std::get<job::read>(it.get()->action);
+			batch_end = a.offset + int(a.buffer_size);
+			if (a.read_ahead.num_blocks <= 0)
+				continue;
+			hint_first = std::min(hint_first, a.read_ahead.first_block);
+			hint_end = std::max(hint_end, a.read_ahead.first_block + a.read_ahead.num_blocks);
+		}
+		// the batch is contiguous and in ascending offset order, so the last
+		// job ends it
+		hint_first = std::max(hint_first, ceil_div(batch_end, default_block_size));
+		if (hint_end <= hint_first)
+			return {};
+		return {hint_first, hint_end - hint_first};
+	}
 }}
