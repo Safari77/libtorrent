@@ -340,6 +340,15 @@ void apply_deprecated_dht_settings(settings_pack& sett, bdecode_node const& s)
 		}
 	}
 
+	// defined out of line so the counter is unique across shared library
+	// boundaries. non-atomic is fine: listen_socket_t is only ever
+	// constructed on the network thread.
+	std::uint32_t listen_socket_t::next_id()
+	{
+		static std::uint32_t next = 0;
+		return ++next;
+	}
+
 	bool listen_socket_t::can_route(address const& addr) const
 	{
 		// if this is a proxy, we assume it can reach everything
@@ -2284,7 +2293,7 @@ retry:
 		// it was disabled at. This change would affect the ABI in 1.2, so
 		// should be done in 2.0 or later
 		for (auto& t : m_torrents)
-			t->enable_all_trackers();
+			t->on_listen_sockets_changed();
 	}
 
 	void session_impl::reopen_network_sockets(reopen_network_flags_t const options)
@@ -5425,10 +5434,13 @@ retry:
 			if (match)
 			{
 				impl->m_sock = match;
-				return match->local_endpoint;
+				bind_ep = match->local_endpoint;
+				return bind_ep;
 			}
 			ec.assign(boost::system::errc::not_supported, generic_category());
-			return {};
+			// return the named object on every path, to allow NRVO
+			bind_ep = tcp::endpoint{};
+			return bind_ep;
 		}
 
 		if (!m_outgoing_interfaces.empty())
