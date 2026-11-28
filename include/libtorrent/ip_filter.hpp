@@ -19,6 +19,7 @@ see LICENSE file.
 #include <cstdint>
 #include <tuple>
 #include <limits>
+#include <utility>
 
 #include "libtorrent/address.hpp"
 
@@ -66,6 +67,46 @@ namespace aux {
 	inline std::uint16_t max_addr<std::uint16_t>()
 	{ return (std::numeric_limits<std::uint16_t>::max)(); }
 
+	// filter_impl stores addresses as host order integers, since comparing
+	// them is much cheaper than comparing byte arrays. IPv4 addresses are a
+	// std::uint32_t, IPv6 addresses are the high and low 64 bits, which
+	// std::pair orders lexicographically
+	using ipv6_int = std::pair<std::uint64_t, std::uint64_t>;
+
+	inline std::uint32_t plus_one(std::uint32_t const val) { return val + 1; }
+	inline std::uint32_t minus_one(std::uint32_t const val) { return val - 1; }
+	template <>
+	inline std::uint32_t zero<std::uint32_t>()
+	{
+		return 0;
+	}
+	template <>
+	inline std::uint32_t max_addr<std::uint32_t>()
+	{
+		return (std::numeric_limits<std::uint32_t>::max)();
+	}
+
+	inline ipv6_int plus_one(ipv6_int const& val)
+	{
+		std::uint64_t const low = val.second + 1;
+		return {low == 0 ? val.first + 1 : val.first, low};
+	}
+	inline ipv6_int minus_one(ipv6_int const& val)
+	{
+		return {val.second == 0 ? val.first - 1 : val.first, val.second - 1};
+	}
+	template <>
+	inline ipv6_int zero<ipv6_int>()
+	{
+		return {0, 0};
+	}
+	template <>
+	inline ipv6_int max_addr<ipv6_int>()
+	{
+		return {(std::numeric_limits<std::uint64_t>::max)(),
+			(std::numeric_limits<std::uint64_t>::max)()};
+	}
+
 	// this is the generic implementation of
 	// a filter for a specific address type.
 	// it works with IPv4 and IPv6
@@ -87,24 +128,27 @@ namespace aux {
 		{
 			range(Addr addr, std::uint32_t a = 0) : start(addr), access(a) {} // NOLINT
 			bool operator<(range const& r) const { return start < r.start; }
-			bool operator<(Addr const& a) const { return start < a; }
 			Addr start;
 			// the end of the range is implicit
 			// and given by the next entry in the set
 			std::uint32_t access;
 			friend bool operator==(range const& lhs, range const& rhs)
 			{ return lhs.start == rhs.start && lhs.access == rhs.access; }
+			// lets upper_bound() look up an address without constructing a
+			// temporary range
+			friend bool operator<(Addr const& lhs, range const& rhs) { return lhs < rhs.start; }
 		};
 
-		std::set<range> m_access_list;
+		std::set<range, std::less<>> m_access_list;
 	};
 
-	extern template class filter_impl<address_v4::bytes_type>;
-	extern template class filter_impl<address_v6::bytes_type>;
+	extern template class filter_impl<std::uint32_t>;
+	extern template class filter_impl<ipv6_int>;
 	extern template class filter_impl<std::uint16_t>;
 
-	extern template std::vector<ip_range<address_v4>> filter_impl<address_v4::bytes_type>::export_filter() const;
-	extern template std::vector<ip_range<address_v6>> filter_impl<address_v6::bytes_type>::export_filter() const;
+	extern template std::vector<ip_range<address_v4>>
+	filter_impl<std::uint32_t>::export_filter() const;
+	extern template std::vector<ip_range<address_v6>> filter_impl<ipv6_int>::export_filter() const;
 	extern template std::vector<ip_range<std::uint16_t>> filter_impl<std::uint16_t>::export_filter() const;
 }
 
@@ -157,7 +201,9 @@ struct TORRENT_EXPORT ip_filter
 	// means disallowed.
 	//
 	// precondition:
-	// ``first.is_v4() == last.is_v4() && first.is_v6() == last.is_v6()``
+	// ``first.is_v4() == last.is_v4()``, and either both or neither of
+	// ``first`` and ``last`` are v4-mapped IPv6 addresses. A rule violating
+	// this is ignored.
 	//
 	// postcondition:
 	// ``access(x) == flags`` for every ``x`` in the range [``first``, ``last``]
@@ -200,13 +246,15 @@ struct TORRENT_EXPORT ip_filter
 	// The return value is a tuple containing two range-lists. One for IPv4 addresses
 	// and one for IPv6 addresses. Note that a rule added via add_rule() with a
 	// v4-mapped IPv6 range (``::ffff:0:0/96``) is stored, and returned, as an
-	// IPv4 range rather than an IPv6 one.
+	// IPv4 range rather than an IPv6 one. Since v4-mapped addresses are
+	// never looked up in the IPv6 rules, IPv6 ranges that start or end
+	// inside ``::ffff:0:0/96`` are trimmed to exclude it, and ranges
+	// entirely inside it are left out.
 	filter_tuple_t export_filter() const;
 
 private:
-
-	aux::filter_impl<address_v4::bytes_type> m_filter4;
-	aux::filter_impl<address_v6::bytes_type> m_filter6;
+	aux::filter_impl<std::uint32_t> m_filter4;
+	aux::filter_impl<aux::ipv6_int> m_filter6;
 };
 
 // the port filter maps non-overlapping port ranges to flags. This
