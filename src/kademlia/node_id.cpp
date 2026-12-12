@@ -138,7 +138,7 @@ void make_id_secret(node_id& in)
 node_id generate_random_id()
 {
 	char r[20];
-	aux::random_bytes(r);
+	aux::crypto_random_bytes(r);
 	return hasher(r, 20).final();
 }
 

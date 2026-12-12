@@ -15,8 +15,12 @@ see LICENSE file.
 #include "libtorrent/hasher.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/assert.hpp"
+#include "libtorrent/aux_/throw.hpp"
 
-#if defined TORRENT_USE_LIBCRYPTO
+#if defined TORRENT_USE_WOLFSSL
+#include <wolfssl/wolfcrypt/sha.h>
+#include <wolfssl/wolfcrypt/sha256.h>
+#elif defined TORRENT_USE_LIBCRYPTO
 #include <openssl/opensslv.h> // for OPENSSL_VERSION_NUMBER
 #endif
 
@@ -58,21 +62,41 @@ EVP_MD const* sha256_md() { return EVP_sha256(); }
 
 TORRENT_CRYPTO_NAMESPACE
 
-	hasher::hasher()
-	{
+#if defined TORRENT_USE_WOLFSSL
+namespace {
+// wolfCrypt error codes have no error_category, the specific code is lost
+void wolfcrypt_check(int const ret)
+{
+	if (ret != 0)
+		aux::throw_ex<system_error>(error_code(boost::system::errc::io_error, generic_category()));
+}
+}
+
+void hasher::deleter::operator()(::wc_Sha* const ctx) const
+{
+	wc_ShaFree(ctx);
+	std::default_delete<::wc_Sha>()(ctx);
+}
+#endif
+
+hasher::hasher()
+{
 #ifdef TORRENT_USE_LIBGCRYPT
 		gcry_md_open(&m_context, GCRY_MD_SHA1, 0);
 #elif TORRENT_USE_COMMONCRYPTO
 		CC_SHA1_Init(&m_context);
 #elif TORRENT_USE_CNG
 #elif TORRENT_USE_CRYPTOAPI
+#elif defined TORRENT_USE_WOLFSSL
+	m_context.reset(std::make_unique<::wc_Sha>().release());
+	wolfcrypt_check(wc_InitSha(m_context.get()));
 #elif defined TORRENT_USE_LIBCRYPTO
 		m_context = EVP_MD_CTX_new();
 		EVP_DigestInit_ex(m_context, sha1_md(), nullptr);
 #else
 		aux::SHA1_init(&m_context);
 #endif
-	}
+}
 
 	hasher::hasher(span<char const> data)
 		: hasher()
@@ -98,6 +122,24 @@ TORRENT_CRYPTO_NAMESPACE
 		if (this == &h) return *this;
 		gcry_md_close(m_context);
 		gcry_md_copy(&m_context, h.m_context);
+		return *this;
+	}
+#elif defined TORRENT_USE_WOLFSSL
+	hasher::hasher(hasher const& h)
+		: m_context(std::make_unique<::wc_Sha>().release())
+	{
+		wolfcrypt_check(wc_ShaCopy(h.m_context.get(), m_context.get()));
+	}
+
+	hasher& hasher::operator=(hasher const& h) &
+	{
+		if (this == &h)
+			return *this;
+		if (m_context)
+			wc_ShaFree(m_context.get());
+		else
+			m_context.reset(std::make_unique<::wc_Sha>().release());
+		wolfcrypt_check(wc_ShaCopy(h.m_context.get(), m_context.get()));
 		return *this;
 	}
 #elif defined TORRENT_USE_LIBCRYPTO
@@ -154,6 +196,10 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.update(data);
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.update(data);
+#elif defined TORRENT_USE_WOLFSSL
+		wolfcrypt_check(wc_ShaUpdate(m_context.get(),
+			reinterpret_cast<::byte const*>(data.data()),
+			static_cast<::word32>(data.size())));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestUpdate(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
@@ -176,6 +222,8 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.get_hash(digest.data(), digest.size());
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.get_hash(digest.data(), digest.size());
+#elif defined TORRENT_USE_WOLFSSL
+		wolfcrypt_check(wc_ShaFinal(m_context.get(), reinterpret_cast<::byte*>(digest.data())));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestFinal_ex(m_context, reinterpret_cast<unsigned char*>(digest.data()), nullptr);
 #else
@@ -194,6 +242,9 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.reset();
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.reset();
+#elif defined TORRENT_USE_WOLFSSL
+		wc_ShaFree(m_context.get());
+		wolfcrypt_check(wc_InitSha(m_context.get()));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestInit_ex(m_context, sha1_md(), nullptr);
 #else
@@ -210,6 +261,14 @@ TORRENT_CRYPTO_NAMESPACE
 #endif
 	}
 
+#if defined TORRENT_USE_WOLFSSL
+	void hasher256::deleter::operator()(::wc_Sha256* const ctx) const
+	{
+		wc_Sha256Free(ctx);
+		std::default_delete<::wc_Sha256>()(ctx);
+	}
+#endif
+
 	hasher256::hasher256()
 	{
 #ifdef TORRENT_USE_LIBGCRYPT
@@ -218,6 +277,9 @@ TORRENT_CRYPTO_NAMESPACE
 		CC_SHA256_Init(&m_context);
 #elif TORRENT_USE_CNG
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
+#elif defined TORRENT_USE_WOLFSSL
+		m_context.reset(std::make_unique<::wc_Sha256>().release());
+		wolfcrypt_check(wc_InitSha256(m_context.get()));
 #elif defined TORRENT_USE_LIBCRYPTO
 		m_context = EVP_MD_CTX_new();
 		EVP_DigestInit_ex(m_context, sha256_md(), nullptr);
@@ -250,6 +312,24 @@ TORRENT_CRYPTO_NAMESPACE
 		if (this == &h) return *this;
 		gcry_md_close(m_context);
 		gcry_md_copy(&m_context, h.m_context);
+		return *this;
+	}
+#elif defined TORRENT_USE_WOLFSSL
+	hasher256::hasher256(hasher256 const& h)
+		: m_context(std::make_unique<::wc_Sha256>().release())
+	{
+		wolfcrypt_check(wc_Sha256Copy(h.m_context.get(), m_context.get()));
+	}
+
+	hasher256& hasher256::operator=(hasher256 const& h) &
+	{
+		if (this == &h)
+			return *this;
+		if (m_context)
+			wc_Sha256Free(m_context.get());
+		else
+			m_context.reset(std::make_unique<::wc_Sha256>().release());
+		wolfcrypt_check(wc_Sha256Copy(h.m_context.get(), m_context.get()));
 		return *this;
 	}
 #elif defined TORRENT_USE_LIBCRYPTO
@@ -306,6 +386,10 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.update(data);
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.update(data);
+#elif defined TORRENT_USE_WOLFSSL
+		wolfcrypt_check(wc_Sha256Update(m_context.get(),
+			reinterpret_cast<::byte const*>(data.data()),
+			static_cast<::word32>(data.size())));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestUpdate(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
@@ -328,6 +412,8 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.get_hash(digest.data(), digest.size());
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.get_hash(digest.data(), digest.size());
+#elif defined TORRENT_USE_WOLFSSL
+		wolfcrypt_check(wc_Sha256Final(m_context.get(), reinterpret_cast<::byte*>(digest.data())));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestFinal_ex(m_context, reinterpret_cast<unsigned char*>(digest.data()), nullptr);
 #else
@@ -346,6 +432,9 @@ TORRENT_CRYPTO_NAMESPACE
 		m_context.reset();
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.reset();
+#elif defined TORRENT_USE_WOLFSSL
+		wc_Sha256Free(m_context.get());
+		wolfcrypt_check(wc_InitSha256(m_context.get()));
 #elif defined TORRENT_USE_LIBCRYPTO
 		EVP_DigestInit_ex(m_context, sha256_md(), nullptr);
 #else

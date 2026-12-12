@@ -299,7 +299,7 @@ void clear_expensive_pieces(
 void web_peer_connection::on_connected()
 {
 	peer_id pid;
-	aux::random_bytes(pid);
+	aux::crypto_random_bytes(pid);
 	set_pid(pid);
 
 	if (!m_web->have_files.empty() && m_web->have_files.none_set())

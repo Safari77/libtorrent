@@ -19,14 +19,13 @@ see LICENSE file.
 #include <random>
 #include <utility>
 
-#if !defined TORRENT_USE_LIBCRYPTO || defined TORRENT_USE_WOLFSSL
+#if !defined TORRENT_USE_LIBCRYPTO
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/multiprecision/integer.hpp>
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 #endif
 
-#if defined TORRENT_USE_LIBCRYPTO && !defined TORRENT_USE_WOLFSSL \
-	&& defined BOOST_NO_CXX11_THREAD_LOCAL
+#if defined TORRENT_USE_LIBCRYPTO && defined BOOST_NO_CXX11_THREAD_LOCAL
 #include <mutex>
 #endif
 
@@ -37,8 +36,7 @@ see LICENSE file.
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/hasher.hpp"
 
-#if defined TORRENT_USE_LIBCRYPTO && !defined TORRENT_USE_WOLFSSL \
-	&& defined BOOST_NO_CXX11_THREAD_LOCAL
+#if defined TORRENT_USE_LIBCRYPTO && defined BOOST_NO_CXX11_THREAD_LOCAL
 namespace {
 	// if BN_CTX can't be thread_local, fall back to a single shared
 	// instance protected by a mutex (see src/random.cpp for the same
@@ -49,11 +47,12 @@ namespace {
 
 namespace libtorrent::aux {
 
-#if defined TORRENT_USE_LIBCRYPTO && !defined TORRENT_USE_WOLFSSL
+#if defined TORRENT_USE_LIBCRYPTO
 
-	dh_key_exchange::key_t const& dh_key_exchange::dh_prime()
-	{
-		static key_t const prime = [] {
+dh_key_exchange::key_t const& dh_key_exchange::dh_prime()
+{
+	static key_t const prime =
+		[] {
 			BIGNUM* p = nullptr;
 			BN_hex2bn(&p,
 				"FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B2251"
@@ -61,8 +60,8 @@ namespace libtorrent::aux {
 				"42E9A63A36210000000000090563");
 			return key_t(p);
 		}();
-		return prime;
-	}
+	return prime;
+}
 
 	dh_key_exchange::key_t const& dh_key_exchange::two()
 	{
@@ -144,10 +143,8 @@ namespace libtorrent::aux {
 	// Set the prime P and the generator, generate local public key
 	dh_key_exchange::dh_key_exchange()
 	{
-		// intentionally a non-cryptographic PRNG, see the class comment in
-		// pe_crypto.hpp
 		aux::array<std::uint8_t, 20> random_key;
-		aux::random_bytes({reinterpret_cast<char*>(random_key.data()),
+		aux::crypto_random_bytes({reinterpret_cast<char*>(random_key.data()),
 			static_cast<std::ptrdiff_t>(random_key.size())});
 
 		// create local key (random)

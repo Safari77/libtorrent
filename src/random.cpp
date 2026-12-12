@@ -40,7 +40,15 @@ see LICENSE file.
 #elif TORRENT_USE_CRYPTOAPI
 #include "libtorrent/aux_/win_crypto_provider.hpp"
 
-#elif defined TORRENT_USE_LIBCRYPTO && !defined TORRENT_USE_WOLFSSL
+#elif defined TORRENT_USE_WOLFSSL
+
+#include "libtorrent/aux_/scope_end.hpp"
+#include "libtorrent/aux_/disable_warnings_push.hpp"
+#include <wolfssl/wolfcrypt/random.h>
+#include "libtorrent/aux_/disable_warnings_pop.hpp"
+#include <algorithm>
+
+#elif defined TORRENT_USE_LIBCRYPTO
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 extern "C"
@@ -114,10 +122,9 @@ void crypto_random_bytes(span<char> buffer)
 {
 #ifdef TORRENT_BUILD_SIMULATOR
 	// In the simulator we want deterministic random numbers
-	std::generate(buffer.begin(), buffer.end(), [] {
-		return static_cast<char>(static_cast<unsigned char>(random(0xff)));
-	});
+	std::generate(buffer.begin(), buffer.end(), [] { return char(random(0xff)); });
 #elif TORRENT_USE_GETRANDOM
+#warning YES using gerandom
 	char* ptr = buffer.data();
 	std::size_t remaining = static_cast<std::size_t>(buffer.size());
 
@@ -148,22 +155,27 @@ void crypto_random_bytes(span<char> buffer)
 #elif TORRENT_USE_CRYPTOAPI
 	// windows
 	aux::crypt_gen_random(buffer);
-#elif defined TORRENT_USE_LIBCRYPTO && !defined TORRENT_USE_WOLFSSL
-	// wolfSSL uses wc_RNG_GenerateBlock as the internal function for the
-	// openssl compatibility layer. This function API does not support
-	// an arbitrary buffer size (openssl does), it is limited by the
-	// constant RNG_MAX_BLOCK_LEN.
-	// TODO: improve calling RAND_bytes multiple times, using fallback for now
-
-	// openssl
-	int r = RAND_bytes(reinterpret_cast<unsigned char*>(buffer.data()), int(buffer.size()));
-	if (r != 1)
+#elif defined TORRENT_USE_WOLFSSL
+	// WC_RNG isn't thread safe, and this is called rarely enough that
+	// seeding a new one each time is cheap
+	WC_RNG rng;
+	if (wc_InitRng(&rng) != 0)
 		aux::throw_ex<system_error>(errors::no_entropy);
-#elif TORRENT_USE_DEV_RANDOM
-	dev_random dev;
-	dev.read(buffer);
-#else
-
+	auto const free_rng = aux::scope_end([&] { wc_FreeRng(&rng); });
+	while (!buffer.empty())
+	{
+		auto const n = std::min(buffer.size(), std::ptrdiff_t(RNG_MAX_BLOCK_LEN));
+		if (wc_RNG_GenerateBlock(
+					 &rng, reinterpret_cast<::byte*>(buffer.data()), static_cast<::word32>(n))
+		    != 0)
+			aux::throw_ex<system_error>(errors::no_entropy);
+		buffer = buffer.subspan(n);
+	}
+#elif defined TORRENT_USE_LIBCRYPTO
+	// openssl
+	int r = RAND_bytes(reinterpret_cast<unsigned char*>(buffer.data())
+			   , int(buffer.size()));
+	if (r != 1) aux::throw_ex<system_error>(errors::no_entropy);
 #if TORRENT_BROKEN_RANDOM_DEVICE
 	// even pseudo random numbers rely on being able to seed the random
 	// generator
@@ -175,7 +187,7 @@ void crypto_random_bytes(span<char> buffer)
 	});
 #else
 #error \
-	"no secure entropy source available. If you really want insecure random numbers, define TORRENT_I_WANT_INSECURE_RANDOM_NUMBERS"
+			"no secure entropy source available. If you really want insecure random numbers, define TORRENT_I_WANT_INSECURE_RANDOM_NUMBERS"
 #endif
 #endif
 

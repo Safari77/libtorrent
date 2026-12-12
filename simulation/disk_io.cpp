@@ -17,6 +17,7 @@ see LICENSE file.
 #include "libtorrent/disk_observer.hpp"
 #include "libtorrent/aux_/apply_pad_files.hpp"
 #include "libtorrent/aux_/random.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/load_torrent.hpp"
 #include "libtorrent/span.hpp"
 
@@ -421,7 +422,7 @@ struct test_disk_io final : lt::disk_interface
 		m_files = &fs;
 		m_v1 = params.v1;
 		m_v2 = params.v2;
-		m_blocks_per_piece = fs.piece_length() / lt::default_block_size;
+		m_blocks_per_piece = lt::aux::ceil_div(fs.piece_length(), lt::default_block_size);
 		m_pad_bytes = compute_pad_bytes(fs);
 
 		// a remove_torrent() + new_torrent() pair re-adds the same
@@ -607,6 +608,9 @@ struct test_disk_io final : lt::disk_interface
 		TORRENT_ASSERT(m_files);
 		++*m_state.num_hash_calls;
 
+		if (m_state.hash_jobs)
+			++*m_state.hash_jobs;
+
 		auto const seek_time = disk_seek(piece, 0, m_blocks_per_piece * lt::default_block_size);
 
 		auto const delay = seek_time
@@ -614,11 +618,22 @@ struct test_disk_io final : lt::disk_interface
 			+ m_state.hash_time * m_blocks_per_piece
 			+ m_state.hash_time * block_hashes.size();
 
-		queue_event(delay, [this, piece, block_hashes, h=std::move(handler)] () mutable {
+		queue_event(delay, [this, piece, block_hashes, h = std::move(handler)]() mutable {
+			if (piece == m_state.hash_error_piece && !std::exchange(m_hash_error_sent, true))
+			{
+				lt::storage_error const err(lt::error_code(boost::system::errc::permission_denied,
+												boost::system::generic_category()),
+					lt::file_index_t{0},
+					lt::operation_t::file_read);
+				complete_hash(
+					piece, [h = std::move(h), piece, err] { h(piece, lt::sha1_hash{}, err); });
+				return;
+			}
 
 			int const piece_size = m_files->piece_size(piece);
 			int const pad_bytes = pads_in_piece(m_pad_bytes, piece);
-			int const payload_blocks = piece_size / lt::default_block_size - pad_bytes / lt::default_block_size;
+			int const payload_blocks =
+				lt::aux::ceil_div(piece_size - pad_bytes, lt::default_block_size);
 			int const block_idx = static_cast<int>(piece) * m_blocks_per_piece;
 			for (int i = 0; i < payload_blocks; ++i)
 			{
@@ -635,7 +650,8 @@ struct test_disk_io final : lt::disk_interface
 					ph = rand_sha1();
 				}
 				// If we're missing a block, return an invalid hash
-				post(m_ioc, [h=std::move(h), piece, ph]{ h(piece, ph, lt::storage_error{}); });
+				complete_hash(
+					piece, [h = std::move(h), piece, ph] { h(piece, ph, lt::storage_error{}); });
 				return;
 			}
 
@@ -668,7 +684,8 @@ struct test_disk_io final : lt::disk_interface
 			if (any_corrupt)
 				hash = rand_sha1();
 
-			post(m_ioc, [h=std::move(h), piece, hash]{ h(piece, hash, lt::storage_error{}); });
+			complete_hash(
+				piece, [h = std::move(h), piece, hash] { h(piece, hash, lt::storage_error{}); });
 		});
 	}
 
@@ -748,10 +765,15 @@ struct test_disk_io final : lt::disk_interface
 		if (p && lt::aux::contains_resume_data(*p))
 			ret = lt::status_t{};
 
+		// a partial have_pieces bitfield means the check was interrupted, the
+		// same rule as the real disk backends
+		if (p && !p->have_pieces.empty() && p->have_pieces.size() < m_files->num_pieces())
+			ret |= lt::disk_status::partial_check;
+
 		lt::typed_bitfield<lt::piece_index_t> checked_pieces;
-		// only worth it when we're actually about to hash-check every
-		// piece; resume data we trust (or no files at all) needs no hint
-		if (ret & lt::disk_status::need_full_check)
+		// only worth it when we're actually about to hash-check
+		// pieces; resume data we trust (or no files at all) needs no hint
+		if (ret & (lt::disk_status::need_full_check | lt::disk_status::partial_check))
 		{
 			checked_pieces.resize(m_files->num_pieces(), true);
 			// full_invalid means the files exist on disk with the wrong
@@ -798,8 +820,10 @@ struct test_disk_io final : lt::disk_interface
 
 	void async_stop_torrent(lt::storage_index_t, std::function<void()> handler) override
 	{
+		using namespace std::chrono_literals;
 		TORRENT_ASSERT(m_files);
-		post(m_ioc, handler);
+		// a fence job, it must complete after all jobs posted before it
+		queue_event(1us, [this, h = std::move(handler)]() mutable { post(m_ioc, std::move(h)); });
 	}
 
 	void async_set_file_priority(lt::storage_index_t
@@ -902,6 +926,18 @@ private:
 		return true;
 	}
 
+	void complete_hash(lt::piece_index_t const piece, std::function<void()> f)
+	{
+		if (piece != m_state.slow_hash_piece)
+		{
+			post(m_ioc, std::move(f));
+			return;
+		}
+		auto timer = std::make_shared<lt::aux::deadline_timer>(m_ioc);
+		timer->expires_after(m_state.slow_hash_delay);
+		timer->async_wait([timer, f = std::move(f)](lt::error_code const&) { f(); });
+	}
+
 	void queue_event(lt::time_duration dt, std::function<void()> f)
 	{
 		TORRENT_ASSERT(dt > lt::milliseconds(0));
@@ -979,6 +1015,8 @@ private:
 	lt::bitfield m_corrupt;
 
 	int m_blocks_per_piece = 0;
+
+	bool m_hash_error_sent = false;
 
 	// callbacks are posted on this
 	lt::io_context& m_ioc;

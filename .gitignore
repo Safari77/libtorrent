@@ -43,6 +43,7 @@ libtool
 *.orig
 *.rej
 
+/redhat-linux-build/
 bin
 cmake-build-*
 CMakeLists.txt.user
