@@ -378,7 +378,7 @@ bool is_i2p_torrent(add_torrent_params const& p)
 				e.source = lt::announce_entry::source_torrent;
 			else
 				e.source = lt::announce_entry::source_magnet_link;
-			e.tier = std::uint8_t(tier);
+			e.tier = std::uint8_t(std::clamp(tier, 0, 255));
 
 			if (!m_trackers.add_tracker(e))
 				continue;
@@ -1207,9 +1207,8 @@ bool is_i2p_torrent(add_torrent_params const& p)
 
 	void torrent::handle_inconsistent_hashes(piece_index_t const piece)
 	{
-		auto const file_slices = torrent_file().map_block(piece, 0, 0);
-		file_index_t const file = file_slices.empty() ? torrent_status::error_file_none : file_slices[0].file_index;
-		set_error(errors::torrent_inconsistent_hashes, file);
+		set_error(errors::torrent_inconsistent_hashes,
+			torrent_file().layout().file_index_at_piece(piece));
 		// if this is a hybrid torrent, we may have marked some more pieces
 		// as "have" but not yet validated them against the v2 hashes. At
 		// this point, just assume we have no pieces
@@ -1472,8 +1471,7 @@ bool is_i2p_torrent(add_torrent_params const& p)
 
 	// TODO: 3 there's some duplication between this function and
 	// peer_connection::incoming_piece(). is there a way to merge something?
-	void torrent::add_piece(piece_index_t const piece, char const* data
-		, add_piece_flags_t const flags)
+	void torrent::add_piece(piece_index_t const piece, char const* data, add_piece_flags_t)
 	{
 		TORRENT_ASSERT(is_single_thread());
 
@@ -1500,8 +1498,7 @@ bool is_i2p_torrent(add_torrent_params const& p)
 
 		need_picker();
 
-		if (picker().have_piece(piece)
-			&& !(flags & torrent_handle::overwrite_existing))
+		if (picker().have_piece(piece))
 			return;
 
 		peer_request p;
@@ -1514,20 +1511,9 @@ bool is_i2p_torrent(add_torrent_params const& p)
 		{
 			piece_block const block(piece, i);
 
-			bool const finished = picker().is_finished(block);
-
-			// if this block is already finished, only resume if we have the
-			// flag set to overwrite existing data.
-			if (!(flags & torrent_handle::overwrite_existing) && finished)
-				continue;
-
-			bool const downloaded = picker().is_downloaded(block);
-
-			// however, if the block is downloaded by not written to disk yet,
-			// we can't (easily) replace it. We would have to synchronize with
-			// the disk in a clear_piece() call. Instead, just ignore such
-			// blocks.
-			if (downloaded && !finished)
+			// overwriting a block would require an async_clear_piece() first,
+			// overwrite_existing is not worth that complexity
+			if (picker().is_downloaded(block))
 				continue;
 
 			p.length = std::min(piece_size - p.start, block_size());
@@ -2507,6 +2493,23 @@ bool is_i2p_torrent(add_torrent_params const& p)
 					need_picker();
 
 					const int num_bits = std::min(num_blocks_per_piece, int(blocks.size()));
+
+					// the resumed check will hash a complete piece. Verifying it
+					// here too would issue a second async_hash() for it, and
+					// marking its blocks finished would leave it stuck if the
+					// check fails it. A partial piece is never hashed here, and
+					// the check failing it leaves the picker alone, so its
+					// finished blocks are kept
+					if (should_start_full_check && piece >= m_checking_piece)
+					{
+						int const payload_blocks = m_picker->payload_blocks_in_piece(piece);
+						bool complete = payload_blocks <= num_bits;
+						for (int k = 0; complete && k < payload_blocks; ++k)
+							complete = blocks.get_bit(k);
+						if (complete)
+							continue;
+					}
+
 					for (int k = 0; k < num_bits; ++k)
 					{
 						if (blocks.get_bit(k))
@@ -7564,8 +7567,8 @@ bool trigger_announce(reannounce_flags_t const flags, time_point const t, aux::a
 	{
 		if (!m_hash_picker) return;
 		m_hash_picker->hashes_rejected(req);
-		// we need to poke all of the v2 peers in case there are no other
-		// outstanding hash requests
+		// the rejected request stays ineligible until min_request_interval has
+		// passed, so this can only issue other pending hash requests
 		for (auto* peer : m_connections)
 		{
 			if (peer->type() != connection_type::bittorrent) continue;
@@ -7893,6 +7896,10 @@ bool trigger_announce(reannounce_flags_t const flags, time_point const t, aux::a
 			ret.merkle_tree_mask.reserve(num_files);
 			ret.verified_leaf_hashes.clear();
 			ret.verified_leaf_hashes.reserve(num_files);
+			// the verified bits refer to block hashes, which aren't saved
+			// unless they're also the piece hashes
+			bool const save_verified =
+				!valid_metadata() || m_torrent_file->piece_length() == default_block_size;
 			for (auto i : m_merkle_trees.range())
 			{
 				if (valid_metadata() && m_torrent_file->layout().pad_file_at(i))
@@ -7907,24 +7914,10 @@ bool trigger_announce(reannounce_flags_t const flags, time_point const t, aux::a
 				auto [sparse_tree, mask] = t.build_sparse_vector();
 				ret.merkle_trees.emplace_back(std::move(sparse_tree));
 				ret.merkle_tree_mask.emplace_back(std::move(mask));
-				ret.verified_leaf_hashes.emplace_back(t.verified_leafs());
-			}
-
-			if (!has_hash_picker() && !(m_flags & torrent_internal_flags::have_all)
-				&& valid_metadata())
-			{
-				file_storage const& fs = m_torrent_file->layout();
-				ret.verified_leaf_hashes.reserve(fs.num_files());
-				for (file_index_t f(0); f != fs.end_file(); ++f)
-				{
-					if (fs.pad_file_at(f) || fs.file_size(f) == 0)
-					{
-						ret.verified_leaf_hashes.emplace_back();
-						continue;
-					}
-					ret.verified_leaf_hashes.emplace_back(
-						fs.file_num_blocks(f), false);
-				}
+				if (save_verified)
+					ret.verified_leaf_hashes.emplace_back(t.verified_leafs());
+				else
+					ret.verified_leaf_hashes.emplace_back();
 			}
 		}
 	}
@@ -10934,7 +10927,7 @@ namespace {
 #endif // TORRENT_DEBUG_STREAMING
 
 		if (!m_time_critical_pieces.empty()
-			&& !(m_flags & torrent_internal_flags::effective_upload_mode))
+			&& !(m_flags & torrent_internal_flags::effective_upload_mode) && are_files_checked())
 		{
 			request_time_critical_pieces();
 		}
@@ -11592,6 +11585,7 @@ namespace {
 	{
 		TORRENT_ASSERT(is_single_thread());
 		TORRENT_ASSERT(!(m_flags & torrent_internal_flags::effective_upload_mode));
+		TORRENT_ASSERT(are_files_checked());
 
 		// build a list of peers and sort it by download_queue_time
 		// we use this sorted list to determine which peer we should
@@ -12937,24 +12931,37 @@ namespace {
 					fails = a.fails;
 
 #ifndef TORRENT_DISABLE_LOGGING
-					debug_log("*** increment tracker fail count [ep: %s url: %s %d]"
-						, print_endpoint(aep->local_endpoint).c_str(), r.url.c_str(), a.fails);
+					if (should_log())
+					{
+						debug_log("*** increment tracker fail count [ep: %s url: %s %d]",
+							print_endpoint(aep->local_endpoint).c_str(),
+							r.url.c_str(),
+							a.fails);
+					}
 #endif
 					if (ec == boost::system::errc::address_family_not_supported)
 					{
 						// don't try to announce from this endpoint again
 						aep->enabled = false;
 #ifndef TORRENT_DISABLE_LOGGING
-						debug_log("*** disabling endpoint [ep: %s url: %s ]"
-							, print_endpoint(aep->local_endpoint).c_str(), r.url.c_str());
+						if (should_log())
+						{
+							debug_log("*** disabling endpoint [ep: %s url: %s ]",
+								print_endpoint(aep->local_endpoint).c_str(),
+								r.url.c_str());
+						}
 #endif
 					}
 				}
 				else if (r.outgoing_socket)
 				{
 #ifndef TORRENT_DISABLE_LOGGING
-					debug_log("*** no matching endpoint for request [%s, %s]"
-						, r.url.c_str(), print_endpoint(r.outgoing_socket.get_local_endpoint()).c_str());
+					if (should_log())
+					{
+						debug_log("*** no matching endpoint for request [%s, %s]",
+							r.url.c_str(),
+							print_endpoint(r.outgoing_socket.get_local_endpoint()).c_str());
+					}
 #endif
 				}
 
@@ -13010,20 +13017,34 @@ namespace {
 					, local_endpoint, hash_version, r.url, ec);
 			}
 		}
+		// if the tracker that failed was high-priority, make the next attempt high priority as well
+		bool const high_priority = bool(r.kind & tracker_request::high_priority);
+		if (r.event == event_t::stopped)
+		{
+			announce_with_tracker(r.event, high_priority);
+			return;
+		}
+
+		// every announce pass visits all trackers and endpoints. Failures tend
+		// to arrive in bursts (one per tracker and listen socket), so coalesce
+		// them into a single pass. A burst comes from one announce pass, so its
+		// failures share the same priority
+		m_deferred_reannounce.post_deferred(
+			m_ses.get_context(), [self = shared_from_this(), high_priority] {
+				self->wrap(&torrent::on_tracker_failure_reannounce, high_priority);
+			});
+	}
+
+	void torrent::on_tracker_failure_reannounce(bool const high_priority)
+	{
 		// announce to the next working tracker
 		// We may have changed state into checking by now, in which case we
 		// shouldn't keep trying to announce
-		if ((!(m_flags & torrent_internal_flags::torrent_aborted) && !is_paused()
-				&& state() != torrent_status::checking_files)
-			|| r.event == event_t::stopped)
-		{
-			// if the tracker that failed was high-priority, make the next attempt high priority as well
-			announce_with_tracker(r.event, bool(r.kind & tracker_request::high_priority));
-		}
+		if (!(m_flags & torrent_internal_flags::torrent_aborted) && !is_paused()
+			&& state() != torrent_status::checking_files)
+			announce_with_tracker(event_t::none, high_priority);
 		else
-		{
 			update_tracker_timer(aux::time_now32());
-		}
 	}
 
 #ifndef TORRENT_DISABLE_LOGGING

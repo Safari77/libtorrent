@@ -431,6 +431,7 @@ SOURCES = \
   stat_cache.cpp                  \
   storage_utils.cpp               \
   string_util.cpp                 \
+  system_root_certs.cpp           \
   time.cpp                        \
   timestamp_history.cpp           \
   torrent.cpp                     \
@@ -705,6 +706,7 @@ HEADERS = \
   aux_/string_util.hpp              \
   aux_/strview_less.hpp             \
   aux_/suggest_piece.hpp            \
+  aux_/system_root_certs.hpp        \
   aux_/tailqueue.hpp                \
   aux_/throw.hpp                    \
   aux_/time.hpp                     \
@@ -941,6 +943,7 @@ TEST_SOURCES = \
   test_copy_file.cpp \
   test_crc32.cpp \
   test_create_torrent.cpp \
+  test_deferred_handler.cpp \
   test_dht.cpp \
   test_dht_storage.cpp \
   test_direct_dht.cpp \

@@ -33,6 +33,7 @@ see LICENSE file.
 #include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/aux_/stack_allocator.hpp"
+#include "libtorrent/aux_/array.hpp"
 #include "libtorrent/piece_block.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #include "libtorrent/session_stats.hpp"
@@ -3003,14 +3004,10 @@ namespace {
 	{
 		m_samples_idx = alloc.allocate(m_num_samples * 20);
 
-		if (!m_samples_idx.is_valid())
-		{
+		if (m_samples_idx.is_valid())
+			std::memcpy(alloc.ptr(m_samples_idx), samples.data(), samples.size() * 20);
+		else
 			m_num_samples = 0;
-			return;
-		}
-
-		char *ptr = alloc.ptr(m_samples_idx);
-		std::memcpy(ptr, samples.data(), samples.size() * 20);
 
 		std::tie(m_v4_num_nodes, m_v4_nodes_idx, m_v6_num_nodes, m_v6_nodes_idx)
 			= write_nodes(alloc, nodes);
@@ -3209,7 +3206,8 @@ namespace {
 			"tracker_list",
 			"file_priorities",
 			"file_status",
-			"ip_ban"}};
+			"ip_ban",
+			"ca_cert"}};
 
 		TORRENT_ASSERT(alert_type >= 0);
 		TORRENT_ASSERT(alert_type < num_alert_types);
@@ -3402,6 +3400,7 @@ namespace {
 #endif
 	}
 
+#if TORRENT_ABI_VERSION < 5
 	ip_ban_alert::ip_ban_alert(aux::stack_allocator&, address const& addr)
 		: banned_address(addr)
 	{}
@@ -3412,6 +3411,33 @@ namespace {
 		return {};
 #else
 		return "IP banned: " + banned_address.to_string();
+#endif
+	}
+#endif
+
+	ca_cert_alert::ca_cert_alert(aux::stack_allocator& alloc,
+		sha1_hash const& fp,
+		string_view const subject_str,
+		string_view const common_name_str)
+		: fingerprint(fp)
+		, m_alloc(alloc)
+		, m_subject_idx(alloc.copy_string(subject_str))
+		, m_common_name_idx(
+			  common_name_str.empty() ? aux::allocation_slot() : alloc.copy_string(common_name_str))
+	{}
+
+	char const* ca_cert_alert::subject() const { return m_alloc.get().ptr(m_subject_idx); }
+
+	char const* ca_cert_alert::common_name() const { return m_alloc.get().ptr(m_common_name_idx); }
+
+	std::string ca_cert_alert::message() const
+	{
+#ifdef TORRENT_DISABLE_ALERT_MSG
+		return {};
+#else
+		// a few roots have no CN, the full subject is the only name they have
+		char const* const name = common_name()[0] != '\0' ? common_name() : subject();
+		return "SSL CA certificate " + aux::to_hex(fingerprint) + " \"" + name + "\"";
 #endif
 	}
 

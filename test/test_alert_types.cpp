@@ -11,6 +11,7 @@ see LICENSE file.
 
 #include "libtorrent/aux_/alert_manager.hpp"
 #include "libtorrent/alert_types.hpp"
+#include "libtorrent/hex.hpp"
 #include "test.hpp"
 #include "setup_transfer.hpp"
 
@@ -168,14 +169,20 @@ TORRENT_TEST(alerts_types)
 	TEST_ALERT_TYPE(tracker_list_alert, 104, alert_priority::critical, alert_category::status);
 	TEST_ALERT_TYPE(file_priorities_alert, 105, alert_priority::critical, alert_category::status);
 	TEST_ALERT_TYPE(file_status_alert, 106, alert_priority::critical, alert_category::status);
+#if TORRENT_ABI_VERSION < 5
 	TEST_ALERT_TYPE(ip_ban_alert, 107, alert_priority::normal, alert_category::ip_block);
+#else
+	++count_alert_types;
+#endif
+	TEST_ALERT_TYPE(ca_cert_alert, 108, alert_priority::normal, alert_category::ca_cert);
 
 #undef TEST_ALERT_TYPE
 
-	TEST_EQUAL(num_alert_types, 108);
+	TEST_EQUAL(num_alert_types, 109);
 	TEST_EQUAL(num_alert_types, count_alert_types);
 }
 
+#if TORRENT_ABI_VERSION < 5
 TORRENT_TEST(ip_ban_alert)
 {
 	aux::alert_manager mgr(1, ip_ban_alert::static_category);
@@ -195,6 +202,40 @@ TORRENT_TEST(ip_ban_alert)
 
 #ifndef TORRENT_DISABLE_ALERT_MSG
 	TEST_CHECK(a->message().find("10.0.0.1") != std::string::npos);
+#endif
+}
+#endif
+
+TORRENT_TEST(ca_cert_alert)
+{
+	aux::alert_manager mgr(10, ca_cert_alert::static_category);
+
+	TEST_EQUAL(mgr.should_post<ca_cert_alert>(), true);
+
+	sha1_hash const fingerprint("abcdefghijklmnopqrst");
+	mgr.emplace_alert<ca_cert_alert>(fingerprint, "/CN=Test Root CA", "Test Root CA");
+	mgr.emplace_alert<ca_cert_alert>(fingerprint, "/OU=No Common Name", "");
+
+	std::vector<alert*> alerts;
+	mgr.get_all(alerts);
+	TEST_EQUAL(alerts.size(), 2);
+	auto const* a = alert_cast<ca_cert_alert>(alerts[0]);
+	TEST_CHECK(a != nullptr);
+	TEST_CHECK(a->fingerprint == fingerprint);
+	TEST_EQUAL(std::string(a->subject()), "/CN=Test Root CA");
+	TEST_EQUAL(std::string(a->common_name()), "Test Root CA");
+
+	auto const* b = alert_cast<ca_cert_alert>(alerts[1]);
+	TEST_CHECK(b != nullptr);
+	TEST_EQUAL(std::string(b->subject()), "/OU=No Common Name");
+	TEST_EQUAL(std::string(b->common_name()), "");
+
+#ifndef TORRENT_DISABLE_ALERT_MSG
+	std::string const msg = a->message();
+	TEST_CHECK(msg.find(aux::to_hex(fingerprint)) != std::string::npos);
+	TEST_CHECK(msg.find("\"Test Root CA\"") != std::string::npos);
+	TEST_CHECK(msg.find("/CN=") == std::string::npos);
+	TEST_CHECK(b->message().find("\"/OU=No Common Name\"") != std::string::npos);
 #endif
 }
 
@@ -353,6 +394,25 @@ TORRENT_TEST(dht_sample_infohashes_alert)
 	std::sort(nv.begin(), nv.end());
 	std::sort(nodes.begin(), nodes.end());
 	TEST_CHECK(nv == nodes);
+}
+
+TORRENT_TEST(dht_sample_infohashes_alert_no_samples)
+{
+	aux::alert_manager mgr(1, dht_sample_infohashes_alert::static_category);
+
+	std::vector<std::pair<sha1_hash, udp::endpoint>> const nv = {
+		{rand_hash(), rand_udp_ep(rand_v4)}};
+
+	mgr.emplace_alert<dht_sample_infohashes_alert>(
+		rand_hash(), rand_udp_ep(), seconds(10), 0, std::vector<sha1_hash>{}, nv);
+
+	std::vector<alert*> alerts;
+	mgr.get_all(alerts);
+	TEST_EQUAL(alerts.size(), 1);
+	auto const* a = alert_cast<dht_sample_infohashes_alert>(alerts.front());
+	TEST_CHECK(a != nullptr);
+	TEST_EQUAL(a->num_samples(), 0);
+	TEST_CHECK(a->nodes() == nv);
 }
 
 #ifndef TORRENT_DISABLE_ALERT_MSG

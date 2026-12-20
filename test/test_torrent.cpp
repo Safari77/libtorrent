@@ -1067,6 +1067,36 @@ TORRENT_TEST(tracker_source_attribution)
 	}
 }
 
+TORRENT_TEST(tracker_limit_and_tier_clamp)
+{
+	std::vector<lt::create_file_entry> fs;
+	fs.emplace_back("test_torrent_dir6/tmp1", 1024);
+	lt::create_torrent t(std::move(fs), 1024);
+	t.set_hash(0_piece, sha1_hash::max());
+	auto const ti = load_torrent_buffer(bencode(t.generate())).ti;
+
+	lt::session ses(settings());
+
+	add_torrent_params p;
+	p.info_hashes = ti->info_hashes();
+	for (int i = 0; i < 1000; ++i)
+	{
+		p.trackers.push_back("http://example.com/announce?n=" + std::to_string(i));
+		p.tracker_tiers.push_back(i);
+	}
+	p.save_path = ".";
+	torrent_handle const h = ses.add_torrent(std::move(p));
+	std::vector<announce_entry> const trackers = h.trackers();
+	TEST_EQUAL(trackers.size(), 500);
+	int max_tier = 0;
+	for (auto const& ae : trackers)
+		max_tier = std::max(max_tier, int(ae.tier));
+	TEST_EQUAL(max_tier, 255);
+	// trackers past the tier limit must not wrap around to low tiers
+	TEST_EQUAL(trackers.back().url, "http://example.com/announce?n=499");
+	TEST_EQUAL(int(trackers.back().tier), 255);
+}
+
 // a file whose name was changed by duplicate resolution, and then renamed by
 // the user back to its original (colliding) name, must keep the user's name
 // across a resume data round trip
@@ -1104,8 +1134,7 @@ TORRENT_TEST(resume_keeps_user_rename_to_original_duplicate_name)
 		torrent_handle h = ses.add_torrent(std::move(p));
 
 		h.rename_file(1_file, user_name);
-		alert const* a =
-			wait_for_alert(ses, file_renamed_alert::alert_type, "ses", pop_alerts::cache_alerts);
+		alert const* a = wait_for_alert(ses, file_renamed_alert::alert_type, "ses");
 		TEST_CHECK(a);
 		{
 			lt::renamed_files const rf = h.get_renamed_files();
@@ -1114,8 +1143,7 @@ TORRENT_TEST(resume_keeps_user_rename_to_original_duplicate_name)
 		}
 
 		h.save_resume_data();
-		a = wait_for_alert(
-			ses, save_resume_data_alert::alert_type, "ses", pop_alerts::cache_alerts);
+		a = wait_for_alert(ses, save_resume_data_alert::alert_type, "ses");
 		TEST_CHECK(a);
 		if (!a)
 			return;
